@@ -24,77 +24,22 @@ use tokio::time::{sleep, timeout};
 
 mod support;
 
-/// Reserve `count` free loopback ports (bind :0, read addr, release).
-fn free_addrs(count: usize) -> Vec<SocketAddr> {
-    let ls: Vec<std::net::TcpListener> = (0..count)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    ls.iter().map(|l| l.local_addr().unwrap()).collect()
-}
-
 /// Bring up an `n`-node **control-only** cluster, one process (in this test
 /// binary) per node — each its own `ClusterEdgeState`, matching a real
-/// deployment. Retries the (allocate-fresh-ports + start-all) as a unit
-/// (the documented port-TOCTOU mitigation: `free_addrs` releases each probed
-/// port before `run_node_control` rebinds it, so another test binary can
-/// steal one in the window).
+/// deployment. Bind-and-hold, no retry (issue #1433): every node's listeners
+/// are bound (and held) before any node starts; see
+/// `support::bring_up_split_deadline`.
 async fn bring_up_control(n: usize, dir: &std::path::Path) -> (Vec<Node>, animusd::ClusterConfig) {
-    for attempt in 0..16 {
-        // Six addresses per index even though a control-only entry only ever
-        // binds four of them (internal, client, admin, intra) — `RoleAddrs::
-        // dynamo` isn't `Option`, and matching the six-port stride (ADR
-        // 0047) keeps this config trivially comparable to a combined-mode one.
-        let addrs = free_addrs(n * 6);
-        let nodes_cfg: Vec<animusd::RoleAddrs> = (0..n)
-            .map(|i| animusd::RoleAddrs {
-                id: animusd::config::node_id(i),
-                role: animusd::config::NodeRole::Control,
-                internal: addrs[6 * i],
-                client: addrs[6 * i + 1],
-                dynamo: addrs[6 * i + 2],
-                admin: addrs[6 * i + 3],
-                intra: addrs[6 * i + 4],
-                console: addrs[6 * i + 5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            })
-            .collect();
-        let config = animusd::ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: nodes_cfg,
-            dynamo_auth: None,
-            cluster_settings: None,
-        };
-        let mut nodes = Vec::new();
-        let mut failed = false;
-        for i in 0..n {
-            match animusd::run_node_control(
-                &config,
-                i,
-                dir.join(format!("node-{attempt}-{i}")),
-                animusd::StorageBackend::default(),
-            )
-            .await
-            {
-                Ok(node) => nodes.push(node),
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        if !failed {
-            return (nodes, config);
-        }
-        for node in &nodes {
-            node.shutdown_graceful().await;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!("could not bring up control-only cluster after retries (ports kept getting stolen)");
+    let (nodes, _data, config, _, _) = support::bring_up_split_deadline(
+        n,
+        0,
+        dir,
+        Duration::from_secs(60),
+        animusd::StorageBackend::default(),
+        animusd::StorageBackend::Memory,
+    )
+    .await;
+    (nodes, config)
 }
 
 async fn await_leader(nodes: &[Node]) {

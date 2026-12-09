@@ -19,10 +19,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use animusd::config::NodeRole;
-use animusd::{
-    ClusterConfig, Node, RoleAddrs, SegmentStoreConfig, StorageBackend, StreamSealKnobs,
-};
+use animusd::{ClusterConfig, Node, SegmentStoreConfig, StorageBackend, StreamSealKnobs};
 use tokio::time::{sleep, timeout};
 
 mod support;
@@ -39,53 +36,28 @@ const TEST_SEAL_KNOBS: StreamSealKnobs = StreamSealKnobs {
 };
 
 /// Bring up a single node with [`TEST_SEAL_KNOBS`] and a tiny PITR periodic
-/// base-snapshot cadence (never the real 6-hour production default), retrying
-/// the port-TOCTOU race exactly like `support::start_single_node` does.
+/// base-snapshot cadence (never the real 6-hour production default), bind-and-hold
+/// with no retry loop, exactly like `support::start_single_node`.
 async fn start_single_node_fast_pitr(dir: &Path) -> (Node, ClusterConfig) {
-    let mut last_err = None;
-    for attempt in 0..10 {
-        let addrs = support::free_addrs(6);
-        let config = ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: vec![RoleAddrs {
-                id: animusd::config::node_id(0),
-                role: NodeRole::Both,
-                internal: addrs[0],
-                client: addrs[1],
-                dynamo: addrs[2],
-                admin: addrs[3],
-                intra: addrs[4],
-                console: addrs[5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            }],
-            dynamo_auth: None,
-            cluster_settings: None,
-        };
-        match animusd::run_node_with_streams_and_pitr_snapshot_cadence(
-            &config,
-            0,
-            dir,
-            StorageBackend::default(),
-            Duration::from_secs(600),
-            TEST_SEAL_KNOBS,
-            SegmentStoreConfig::default(),
-            animusd::DEFAULT_STREAM_RETENTION,
-            Duration::from_millis(200),
-        )
-        .await
-        {
-            Ok(node) => return (node, config),
-            Err(e) => {
-                last_err = Some(e);
-                sleep(Duration::from_millis(50 * (attempt + 1))).await;
-            }
-        }
-    }
-    panic!("single node (fast PITR) failed to start after 10 attempts: {last_err:?}");
+    support::start_single_node_with(
+        dir,
+        |_| {},
+        |bound, config| async move {
+            animusd::run_bound_node_with_streams_and_pitr_snapshot_cadence(
+                bound,
+                &config,
+                0,
+                StorageBackend::default(),
+                Duration::from_secs(600),
+                TEST_SEAL_KNOBS,
+                SegmentStoreConfig::default(),
+                animusd::DEFAULT_STREAM_RETENTION,
+                Duration::from_millis(200),
+            )
+            .await
+        },
+    )
+    .await
 }
 
 fn now_secs() -> u64 {
