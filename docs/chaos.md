@@ -268,16 +268,16 @@ for the kernel's ENOSPC, not for every filesystem's timing of it.
 | ID | Status | Why |
 |---|---|---|
 | B-1 | **Not met** | Implemented against real processes: process kill, network partition, delay, SIGSTOP stall, disk full (real tmpfs, needs `CAP_SYS_ADMIN`). Clock skew and slow disk (the other two named by the criterion) are not: see the table above. |
-| B-2 | **Not met** | Every scenario records a history and runs the oracles, but see the findings below: the criterion says "passes". |
-| B-3 | Not met | Policy in ADR 0074 section 1. Finding 1 is not seed-reproducible, but its engine-level mechanism reproduces deterministically (below); converting that into a regression cell is the fix PR's job. |
+| B-2 | Partially met | Every scenario records a history and runs the oracles, and Findings 1 to 3 are resolved or reduced to cells (below). The criterion also names scenarios that do not exist (clock skew, slow disk; B-1), so it stays partial until they do. |
+| B-3 | Met | Policy in ADR 0074 section 1. Every root cause the runs exposed is a seeded sim cell: Finding 1 is `animus-cp-data` `txn_abort_restore_history::*` (production-default grace, burst longer than the 5 s time grace) and the `animus-test` `txn_serializable` `lsm_compaction_*` cells (aggressive grace); Finding 2 is `sim_cluster_dynamo_intent_blocked`; Findings 3 and F-2 are listed with their findings. |
 | B-4 | Met | `.github/workflows/chaos.yml` (PR smoke + nightly). |
 
 ## Findings (first runs, 2026-10-04)
 
 Reported, not fixed: the harness PR does not change product code.
 
-**Finding 1: acknowledged writes lost on keys touched by an aborted cross-tablet transaction
-(probable root cause identified, not yet confirmed end to end; the 2026-10-05 F-2 root cause above, a
+**Finding 1 (resolved, `efcaa6cb`; reduced to cells 2026-12-09): acknowledged writes lost on keys touched by an aborted cross-tablet transaction
+(the two root causes below, the abort-restore lookback and the split key inside a token, are both fixed and have red-before cells; the 2026-10-05 F-2 root cause above, a
 split key inside a token, produces this same signature and is the more likely culprit for runs after
 the prior-value fix).** Seen in 2 of ~25 `smoke`
 runs (seeds 2799062427773259430 at 45 s, and 308 at 90 s; ~1 in 12 for a given window, not
@@ -300,12 +300,34 @@ cause of the chaos runs is the signature (aborted cross-tablet txn, one client's
 compaction-sized delay) plus the engine repro; an instrumented run logging abort-restore misses
 was not done.
 
-**Finding 2: an unconditional `UpdateItem` returns `ConditionalCheckFailedException`.** When a
+**Status (2026-12-09).** The tombstone-GC mechanism is fixed at the root: an intent
+carries the committed value it shadows (`txn-envelope` v2, ADR 0018's 2026-10-04
+amendment), so an abort never reads MVCC history. It is now a committed seeded cell,
+not an uncommitted repro: `animus-cp-data` `txn_abort_restore_history::{abort_after_lsm_compaction_restores_the_committed_value,
+aborted_delete_intent_after_lsm_compaction_restores_the_committed_value}` (`LsmEngine<SimEnv>`,
+production-default options) and the `animus-test` txn corpus's `lsm_compaction_*` cells. Checked
+by reverting the fix locally (abort and `prior_committed` back to the one-hop `get_at`): both
+`txn_abort_restore_history` cells and `txn_corpus_is_serializable` go red, green with it.
+**Caveat found while doing this:** those cells had silently lost their bite. `LsmOptions::default()`
+gained a 5 s time grace (#1206) after they were written (the "1 ms" above is the pre-#1206 grace),
+and their 5 ms-spaced bursts and few-second windows no longer outlasted it, so they stayed
+green with the fix reverted. The `animus-cp-data` burst is now 150 ms-spaced (over 5 s), and the
+`animus-test` tier pins `tombstone_grace_versions` to `1 << 20`. Whether a chaos run's
+wipe was this mechanism or the split-key one (F-2) was never established by an instrumented run;
+both now have red-before cells.
+
+**Finding 2 (resolved, #1203/#1266): an unconditional `UpdateItem` returns `ConditionalCheckFailedException`.** When a
 transaction intent covers the key, the apply-time `KindEval` yields `ConditionFailed` for a write
 with no condition at all (seen hundreds of times per run in `op-trace.txt`). DynamoDB returns
 `TransactionConflictException` for a non-transactional write racing a transaction. Not a
 correctness violation (the write definitely did not apply, the harness records it `info`), but a
 wire-semantics deviation clients will mishandle.
+**Fixed:** the leader-side evaluator records the blocked case as `KindBatchOutcome::IntentBlocked`
+and the wire edge maps it to `TransactionConflictException` (HTTP 400, retryable; singular and
+batch write paths, `animusd` `dynamo.rs`); a genuinely false condition still answers
+`ConditionalCheckFailedException`. Regression: `animusd`
+`sim_cluster_dynamo_intent_blocked::single_item_write_blocked_by_a_transaction_intent_is_a_transaction_conflict`
+(a prepared, unresolved intent over the wire from all three nodes; Put/Update/Delete).
 
 **Finding 3 (resolved, #1204): a consistent read hung 60 s after a full-cluster power cut.** `chaos_kill`, seed
 777: after `kill -9` of all nodes and restart, `GetItem(ConsistentRead: true)` of one key via node 0
@@ -319,8 +341,7 @@ now also opens once the recovering node has itself watched the transaction in do
 (`ClusterEdgeState::in_doubt_grace_elapsed`). Regression:
 `sim_cluster_dynamo_transact::coordinator_crash_recovers_when_the_survivors_clock_restarted_behind_the_record`.
 
-The CI smoke is kept as is (non-required workflow): it will go red intermittently until Finding 1
-is fixed, which is the intended signal.
+The CI smoke is kept as is (non-required workflow): a red run is the intended signal.
 
 ## When it fails
 
