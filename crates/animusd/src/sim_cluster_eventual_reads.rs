@@ -117,6 +117,7 @@ fn scan_req() -> ClientRequest {
         reverse: false,
         table: TABLE.into(),
         stale: true,
+        max_bytes: None,
     }
 }
 
@@ -129,6 +130,7 @@ fn kind_scan_req() -> ClientRequest {
         limit: None,
         reverse: false,
         stale: true,
+        max_bytes: None,
     }
 }
 

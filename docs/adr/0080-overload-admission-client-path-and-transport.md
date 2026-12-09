@@ -4,7 +4,7 @@
 - **Date:** 2026-10-15
 - **Origin:** issue #1296 (companion to #1295 / ADR 0079); the two follow-ups PR #1317 (issue #1304) left open; ADR 0074 section 2 ("every queue is bounded"); maintainer order "ADR first, code after".
 - **Amends:** none. **Depends on:** ADR 0003 (determinism), ADR 0009 (control-plane Raft, 2026-10-14 pipelining amendment), ADR 0016/0017 (CP data plane), ADR 0026 (stream addressing, inbox cap), ADR 0044/0048 (quiescence, heartbeat batching), ADR 0055 (replica-local reads), ADR 0065 (per-table throttling), ADR 0073 (upgrade compatibility), ADR 0074 (exit criteria), ADR 0078 (campaign governor, `LoadMonitor`), ADR 0079 (awake cap, permit pools, shared `lag -> factor` helper).
-- **Not in scope:** the L0 write stall and compaction IO limit (#1300), per-table throttling defaults (ADR 0065 stays opt-in), the `Query`/`Scan` byte cap pushed into the per-tablet RPC (resource-bounds finding 4.3, see "Out of scope"), forwarded-request connection pooling.
+- **Not in scope:** the L0 write stall and compaction IO limit (#1300), per-table throttling defaults (ADR 0065 stays opt-in), the `Query`/`Scan` byte cap pushed into the per-tablet RPC (resource-bounds finding 4.3; done in the 2026-12-09 amendment), forwarded-request connection pooling.
 
 ## Context
 
@@ -314,3 +314,58 @@ truncation, `raftkv-wire/v2.bin`. Mixed version:
 `release5_to_release6_follower_applied_gate` and its negative control.
 
 **2026-10-18 note (ADR 0081, question 8 answered):** `LsmEngine` memtables and compaction buffers stay out of `QueuedBytes`. An engine at its L0 stop level or memtable cap now only delays the apply task, and the stall reaches clients through this ADR's propose bound (`Busy`, `ThrottlingException`); the composition is proven by `animus-cp-data` `lsm_stall_admission::` and `animusd` `sim_cluster_lsm_stall`.
+
+## Amendment 2026-12-09 — the memory-bound audit closes (D-6)
+
+Three residuals of `docs/resource-bounds.md` section 4 are closed here; the audit
+table there now names a test for every row.
+
+1. **Finding 4.3, the scan byte cap at the serving replica.** The cap used to
+   apply at the coordinator after the per-tablet RPC returned, and `StorageEngine::scan`
+   has no limit, so even a `Limit`ed scan read its tablet's whole sub-range into
+   memory. Now `Scan` and `KindScan` carry an optional `max_bytes`
+   (`read_path::SCAN_RPC_MAX_BYTES`, 4 MiB: the 1 MiB evaluated page plus
+   headroom for rows the coordinator skips). The serving replica
+   (`animus-cp-data` `scan_capped`) reads the range in engine windows of about
+   1 MiB (`ScanWindows`: `scan_chunk_ranges` cuts, refined recursively while the
+   engine's `approx_bytes_in_range` says a piece is over the window) and stops
+   once the collected key+value bytes exceed `max_bytes`, the crossing row
+   included, so a scan always makes progress. **No response change:** a reply
+   whose key+value total exceeds `max_bytes` is possibly truncated, and the
+   coordinator then treats the range as not exhausted and resumes after the last
+   key; the per-table fan-outs stop at the first tablet that leaves the running
+   total above the cap. The DynamoDB page semantics (1 MiB evaluated page, ADR
+   0072; `Limit`; `LastEvaluatedKey`) are unchanged because the coordinator's own
+   loop still decides the page.
+   *Classification:* an additive optional request field, skipped when `None`
+   (every existing frame encodes byte-identically, `client-frame/v1.bin`), no
+   gate. N-1 replica: ignores the unknown field, serves the whole range, and the
+   total-over-cap rule handles that reply. N-1 coordinator: never sets it. Pinned
+   by the new fixture `client-frame/v1-scan-max-bytes.bin` and
+   `an_older_decoder_ignores_scan_max_bytes`. Residual: the memory for one engine
+   window (about 1 MiB, more only when a single key-byte range cannot be split,
+   i.e. one row).
+2. **Finding 4.4, the intra listener frame cap.** Lowered from 64 MiB to 16 MiB
+   (`INTRA_LISTENER_FRAME_CAP`). Every request that reaches that listener is a
+   forwarded `ClientRequest` derived from an HTTP request of at most 1 MiB
+   (`animus_node::http::MAX_BODY`) or small by construction; `Vec<u8>` is a JSON
+   number array at most 4 characters per byte; old images, index rows and the
+   change record are evaluated at the leader and are not in the frame. The largest
+   legitimate frame is about 6 MiB (an `MrecApply` batch: 1 MiB budget plus one
+   400 KB row, times 4), so 16 MiB leaves 2.7x. Raft traffic (snapshot chunks of
+   64 KiB, `AppendEntries` of at most 512 entries) is on the `Network` wire, whose
+   64 MiB payload cap (`animus-env`) stays: appends are bounded by entry count,
+   not bytes, so a lower byte cap there could wedge replication of large entries.
+   Node-local, no gate.
+3. **Finding 4.7 residual, the console listener.** The console shares the HTTP
+   reader's 1 MiB body cap and the idle and header timeouts; its header block is
+   now capped at 16 KiB (`CONSOLE_MAX_HEAD_BYTES`) and the DynamoDB and admin
+   listeners' at 64 KiB (`MAX_HEAD_BYTES`, was bounded only by the 1 MiB body
+   cap). Node-local.
+
+Tests: `animus-cp-data` `scan_byte_cap::` (measured engine rows read, resume equals
+the full scan, both directions, `limit`), `animusd` `sim_cluster_scan_byte_cap`
+(3-node `SimCluster`, strong and eventual, local and forwarded arm),
+`client_frame_cap_tests`, real-socket `tests/memory_bounds.rs` (intra, client and
+console/dynamo header bounds) and `http::timeout_tests::an_oversized_header_block_is_refused`.
+

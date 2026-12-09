@@ -197,6 +197,7 @@ use tokio::net::TcpListener;
 
 use crate::authz::{self, Principal};
 use crate::http;
+use crate::read_path::{SCAN_RPC_MAX_BYTES, scan_page_truncated};
 use crate::write_path::KindEvalApplied;
 use crate::{
     ClientCtx, CpGroup, KindWriteBatchItem, KindWriteItemReply, KindWriteOp, ProbeIdentity,
@@ -3347,17 +3348,19 @@ async fn run_export_job_inner(
     let mut file_index: u64 = 0;
     loop {
         let pairs = ctx
-            .cp_scan(
+            .cp_scan_page(
                 table,
                 cursor.clone(),
                 None,
                 Some(EXPORT_CHUNK_ROWS),
                 false,
                 ReadConsistency::Strong,
+                Some(crate::read_path::SCAN_RPC_MAX_BYTES),
             )
             .await
             .map_err(|e| format!("scanning table `{table}`: {e}"))?;
-        let exhausted = pairs.len() < EXPORT_CHUNK_ROWS;
+        let exhausted = pairs.len() < EXPORT_CHUNK_ROWS
+            && !crate::read_path::scan_page_truncated(&pairs, crate::read_path::SCAN_RPC_MAX_BYTES);
         let last_key = pairs.last().map(|(k, _)| k.clone());
 
         let mut lines = String::new();
@@ -8531,7 +8534,10 @@ async fn paginated_table_examine<E: Env, R: RelayClient>(
             consistency,
         )
         .await?;
-        let exhausted = fetch.is_none_or(|f| pairs.len() < f);
+        // D-6: a reply over the serving-side byte cap may have been cut
+        // short, so it never proves the range is exhausted.
+        let exhausted = fetch.is_none_or(|f| pairs.len() < f)
+            && !scan_page_truncated(&pairs, SCAN_RPC_MAX_BYTES);
         // Rows arrive in the requested order, so the frontier to resume from
         // is the last element either way: ascending that is the greatest key
         // seen, descending the least.
@@ -8587,10 +8593,19 @@ async fn paginated_kind_examine<E: Env, R: RelayClient>(
     loop {
         let fetch = want.map(|w| w - examined.len());
         let pairs = ctx
-            .cp_scan_kind_table(table, kind, cursor.clone(), end.clone(), fetch, consistency)
+            .cp_scan_kind_table(
+                table,
+                kind,
+                cursor.clone(),
+                end.clone(),
+                fetch,
+                consistency,
+                Some(SCAN_RPC_MAX_BYTES),
+            )
             .await
             .map_err(map_throttleable_error)?;
-        let exhausted = fetch.is_none_or(|f| pairs.len() < f);
+        let exhausted = fetch.is_none_or(|f| pairs.len() < f)
+            && !scan_page_truncated(&pairs, SCAN_RPC_MAX_BYTES);
         let last_raw_key = pairs.last().map(|(k, _)| k.clone());
         for (key, value) in &pairs {
             if let Some(item) = keep(key, value)? {
@@ -8641,7 +8656,7 @@ async fn paginated_kind_examine_one<E: Env, R: RelayClient>(
     loop {
         let fetch = want.map(|w| w - examined.len());
         let pairs = ctx
-            .cp_scan_kind(
+            .cp_scan_kind_page(
                 table,
                 kind,
                 cursor.clone(),
@@ -8649,10 +8664,12 @@ async fn paginated_kind_examine_one<E: Env, R: RelayClient>(
                 fetch,
                 reverse,
                 consistency,
+                Some(SCAN_RPC_MAX_BYTES),
             )
             .await
             .map_err(map_throttleable_error)?;
-        let exhausted = fetch.is_none_or(|f| pairs.len() < f);
+        let exhausted = fetch.is_none_or(|f| pairs.len() < f)
+            && !scan_page_truncated(&pairs, SCAN_RPC_MAX_BYTES);
         let last_raw_key = pairs.last().map(|(k, _)| k.clone());
         for (key, value) in &pairs {
             if let Some(item) = keep(key, value)? {
@@ -10300,13 +10317,14 @@ async fn native_scan<E: Env, R: RelayClient>(
     reverse: bool,
     consistency: ReadConsistency,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, WireError> {
-    ctx.cp_scan(
+    ctx.cp_scan_page(
         table,
         start.to_vec(),
         end.map(<[u8]>::to_vec),
         limit,
         reverse,
         consistency,
+        Some(SCAN_RPC_MAX_BYTES),
     )
     .await
     .map_err(map_throttleable_error)

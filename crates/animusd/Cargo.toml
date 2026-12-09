@@ -449,6 +449,10 @@ name = "otel_tracing"
 path = "tests/otel_tracing.rs"
 required-features = ["server"]
 [[test]]
+name = "memory_bounds"
+path = "tests/memory_bounds.rs"
+required-features = ["server"]
+[[test]]
 name = "overload"
 path = "tests/overload.rs"
 required-features = ["server"]

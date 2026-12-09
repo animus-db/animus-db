@@ -588,6 +588,16 @@ fn parse_seq(sequence_number: Option<&str>) -> Result<(u64, u32), WireError> {
 /// `GetRecords` (ADR 0042 §7/§9/§10): resolves the shard id against the
 /// catalog **fresh at serve time** — see the module doc's "The two
 /// `GetRecords` serve paths" for the sealed/open split this enables.
+/// The records one `GetRecords` call serves: the caller's `Limit` clamped to
+/// `1..=MAX_GET_RECORDS_LIMIT` (the AWS maximum, 1000), or the default. D-6: this
+/// is the bound on a call's materialized record set; a caller-supplied number
+/// above it never reaches the serve path.
+fn effective_get_records_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_GET_RECORDS_LIMIT)
+        .clamp(1, MAX_GET_RECORDS_LIMIT)
+}
+
 async fn get_records<E: Env, R: RelayClient>(
     ctx: &ClientCtx<E, R>,
     shard_iterator: &str,
@@ -598,9 +608,7 @@ async fn get_records<E: Env, R: RelayClient>(
         WireError::validation(format!("malformed ShardId in iterator `{shard_id}`"))
     })?;
     let tablet = TabletId(tablet_raw);
-    let limit = limit
-        .unwrap_or(DEFAULT_GET_RECORDS_LIMIT)
-        .clamp(1, MAX_GET_RECORDS_LIMIT);
+    let limit = effective_get_records_limit(limit);
     let meta = ctx.effective_metadata();
 
     if let Some(row) = meta.stream_shards.get(&(tablet, epoch)).cloned() {
@@ -771,6 +779,20 @@ async fn get_records_open<E: Env, R: RelayClient>(
 
 #[cfg(test)]
 mod tests {
+    /// D-6: `GetRecords` serves at most `MAX_GET_RECORDS_LIMIT` records however
+    /// large a `Limit` the caller sends, and never zero.
+    #[test]
+    fn get_records_limit_is_clamped_to_the_aws_maximum() {
+        use super::{
+            DEFAULT_GET_RECORDS_LIMIT, MAX_GET_RECORDS_LIMIT, effective_get_records_limit,
+        };
+        assert_eq!(MAX_GET_RECORDS_LIMIT, 1000);
+        assert_eq!(effective_get_records_limit(None), DEFAULT_GET_RECORDS_LIMIT);
+        assert_eq!(effective_get_records_limit(Some(usize::MAX)), 1000);
+        assert_eq!(effective_get_records_limit(Some(1001)), 1000);
+        assert_eq!(effective_get_records_limit(Some(1000)), 1000);
+        assert_eq!(effective_get_records_limit(Some(0)), 1);
+    }
     use super::*;
     use animus_control::{ApplyOutcome, MetaCommand, StreamSpec};
     use animus_tablet::KeyRange;

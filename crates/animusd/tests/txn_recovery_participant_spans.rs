@@ -499,6 +499,7 @@ async fn recovery_resolve_correctly_commits_both_tablets_of_a_two_tablet_transac
                     reverse: false,
                     table: "txn_group_fix".to_string(),
                     stale: false,
+                    max_bytes: None,
                 },
             )
             .await

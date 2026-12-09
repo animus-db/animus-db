@@ -6031,6 +6031,55 @@ mod tests {
     }
 
     /// A normal small frame still flows through the capped reader.
+    /// D-6 (`docs/resource-bounds.md` section 2): the accept-to-pump channel is
+    /// bounded, and a full channel is **back-pressure** on the socket reader
+    /// (it waits, so TCP flow control reaches the sender), never an unbounded
+    /// queue and never a dropped frame.
+    #[tokio::test]
+    async fn read_frames_waits_when_the_accept_channel_is_full() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let mut wire = Vec::new();
+        for i in 0..5u8 {
+            wire.extend_from_slice(&2u32.to_be_bytes());
+            wire.extend_from_slice(b"n0");
+            wire.extend_from_slice(&7u64.to_be_bytes());
+            wire.extend_from_slice(&1u32.to_be_bytes());
+            wire.push(i);
+        }
+        client.write_all(&wire).await.unwrap();
+        drop(client);
+        let (tx, mut rx) = mpsc::channel(2);
+        let reader = tokio::spawn(read_frames(
+            server,
+            tx,
+            Arc::from(Vec::<u8>::new()),
+            Arc::new(HandshakeCfg::default()),
+            MetricsHandle::recording(),
+        ));
+        // All five frames are readable, but only two fit: the reader parks.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !reader.is_finished(),
+            "the reader must wait on a full channel"
+        );
+        // Draining lets it finish, with every frame delivered in order.
+        let mut got = Vec::new();
+        while got.len() < 5 {
+            let env = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("frame in time")
+                .expect("channel open");
+            got.push(env.payload[0]);
+        }
+        assert_eq!(got, vec![0, 1, 2, 3, 4]);
+        tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("reader finishes once drained")
+            .unwrap()
+            .expect("clean EOF");
+    }
+
     #[tokio::test]
     async fn read_frames_still_delivers_a_normal_frame() {
         use tokio::io::AsyncWriteExt;

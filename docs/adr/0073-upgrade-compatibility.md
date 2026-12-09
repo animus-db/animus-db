@@ -3808,3 +3808,10 @@ filter in the table.
   at most 256 B per live table; 565 B with inline filters, 113 B now). The fuzz
   target `lsm_formats` gained a `sstable_filter` decoder and opens SSTable images
   under a format-2 meta too.
+
+## Amendment 2026-12-09: `Scan.max_bytes` / `KindScan.max_bytes` (D-6, ADR 0080 amendment)
+
+| Surface | Class | Why no gate |
+|---|---|---|
+| `ClientRequest::Scan { max_bytes }`, `ClientRequest::KindScan { max_bytes }` (`Option<usize>`, `#[serde(default, skip_serializing_if = "Option::is_none")]`) | additive optional field, no `required_gate` row | `None` is skipped, so an uncapped request encodes byte-identically (`client-frame/v1.bin`). A replica on N-1 ignores an unknown struct-variant field and serves the whole range; the sender's truncation test is the reply total (`> max_bytes`), which is correct for a capped, an uncapped and a fan-out-stopped reply alike, so a mixed roll can only cost an extra empty scan. An N-1 sender never sets it. New fixture `client-frame/v1-scan-max-bytes.bin` (no-overwrite; `animus-node` `format_fixtures::scan_max_bytes_frames_are_byte_identical_to_the_fixture`, `an_older_decoder_ignores_scan_max_bytes`). The intra listener's inbound frame cap (64 MiB to 16 MiB) and the HTTP header caps are node-local (class L): they change what a node accepts, not any shape. |
+

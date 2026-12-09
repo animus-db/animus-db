@@ -63,8 +63,9 @@ first byte (`HEADER_READ_TIMEOUT`, an error), so a slowloris client no longer
 holds a slot indefinitely. Admin handlers share a `max_admin_inflight` gate
 (default 32, `overload.max_admin_inflight`); `/admin/health`, `/admin/live` and
 `/metrics` are exempt (`overload_shed_admin_inflight`). The client-protocol
-listener refuses a declared frame over 16 MiB before allocating; the intra
-listener keeps 64 MiB.
+listener refuses a declared frame over 16 MiB before allocating, and so does the
+intra listener (16 MiB since D-6, down from 64 MiB; see section 2). The dynamo and
+admin listeners bound the header block at 64 KiB and the console at 16 KiB.
 
 ### ADR 0080: the client path and the transport
 
@@ -92,28 +93,38 @@ transaction it cancels with `ThrottlingError`. `/admin/health` reports
 
 ## 2. Memory audit (D-6)
 
-| Path | What is bounded | Bound | Status |
-|---|---|---|---|
-| `animus_node::http::MAX_BODY`, `read_http_request` | header block and body of one HTTP request (dynamo, admin, console) | 1 MiB; `Content-Length` above it is rejected before the body is read | Bounded. Test: `animus-node` http unit tests |
-| DynamoDB `Query`/`Scan` page | evaluated item data per page | 1 MiB (`MAX_QUERY_SCAN_PAGE_BYTES`) | Bounded, coordinator-side only (see follow-up 3) |
-| `BatchGetItem` | keys per call, response size | 100 keys, 16 MiB (`BATCH_GET_MAX_KEYS`, `MAX_BATCH_GET_RESPONSE_BYTES`) | Bounded |
-| `BatchWriteItem` | items, request size | 25 items, 16 MiB | Bounded at decode |
-| `TransactWriteItems`/`TransactGetItems` | actions, bytes | 100 actions, 4 MiB | Bounded |
-| Client/intra framed protocol (`animus_node::codec`, `read_frame`) | one frame | `MAX_FRAME_LEN` 64 MiB, checked before allocation | Bounded (64 MiB x `max_peer_connections` is large; follow-up 4) |
-| Per-listener connection count | tasks and buffers per listener | section 1 | Bounded (new) |
-| In-flight DynamoDB requests | concurrent executing requests | section 1 | Bounded (new) |
-| Raft `InstallSnapshot` | one chunk | 64 KiB (`SNAPSHOT_CHUNK_BYTES`), streamed chunked | Bounded |
-| Raft `AppendEntries` | entries per message | 512 (`MAX_APPEND_ENTRIES_BATCH`) | Bounded |
-| `ProdEnv` inbox per stream (demux) | queued frames and bytes per stream | `InboxCap`; oldest dropped past it, `demux_frames_dropped_overflow` | Bounded |
-| `ProdEnv` internal wire, `read_frames` | one frame's payload | **none**: allocates `vec![0; len]` for a peer-supplied `u32` length (up to 4 GiB) | **Bug, see section 4** |
-| `ProdEnv` accept-to-pump channel (`mpsc::unbounded_channel`, `spawn_accept`) | frames between socket readers and the demux pump | unbounded channel, drained by one pump task into the capped demux | Not an independent bound; follow-up 5 |
-| `SharedWal`/WAL group commit | pending append batch | one round per drain, size follows the Raft batch bound | Bounded transitively by `MAX_APPEND_ENTRIES_BATCH` |
-| Streams `GetRecords` | records per call | `Limit` (AWS max 1000) and page size | Bounded by decode |
-| Export/import jobs | in-memory chunk | `EXPORT_CHUNK_ROWS` 1000 rows per object; per-line import decode | Bounded per chunk; whole-job object count is not |
+Every row names the test that pins its bound. A row without a test is not
+"Bounded".
 
-No other `unbounded_channel`/`mpsc::unbounded` exists outside tests
-(`grep -rn unbounded_channel crates/*/src`). Std/other channels in the tree are
-`oneshot`.
+| Path | What is bounded | Bound | Status and test |
+|---|---|---|---|
+| HTTP request head, `read_http_request` (dynamo, admin) | request line plus header block | 64 KiB (`http::MAX_HEAD_BYTES`), refused before the terminator arrives or when it ends past the bound | Bounded. `http::timeout_tests::an_oversized_header_block_is_refused`; real socket `tests/memory_bounds.rs::http_listeners_close_a_connection_with_an_oversized_header_block` |
+| Console listener request head | request line plus header block | 16 KiB (`http::CONSOLE_MAX_HEAD_BYTES`); body keeps the 1 MiB cap (the console can put a 400 KB item); idle 120 s and header 10 s timeouts | Bounded. Same tests (the console case); `tests/memory_bounds.rs` |
+| `animus_node::http::MAX_BODY` | request body | 1 MiB; `Content-Length` above it is rejected before the body is read | Bounded. `animus-node` `http::tests` (`oversized_content_length_is_rejected_before_any_body_read`, `content_length_exactly_at_max_body_is_accepted`) |
+| DynamoDB `Query`/`Scan` page | evaluated item data per page, **and the per-tablet read** | 1 MiB page (`MAX_QUERY_SCAN_PAGE_BYTES`); each per-tablet RPC is cut at 4 MiB (`SCAN_RPC_MAX_BYTES`) at the serving replica, which reads the engine in ~1 MiB windows | Bounded (finding 4.3 closed). `animus-cp-data` `scan_byte_cap::` (engine rows read are measured), `animusd` `sim_cluster_scan_byte_cap`, `sim_cluster_dynamo_page_size_cap::scan_with_no_limit_pages_by_evaluated_bytes` (the 1 MiB page), fixture `client-frame/v1-scan-max-bytes.bin` |
+| `BatchGetItem` | keys per call, response size | 100 keys, 16 MiB (`BATCH_GET_MAX_KEYS`, `MAX_BATCH_GET_RESPONSE_BYTES`) | Bounded. `animus-dynamo` `batch_get_accepts_the_cap_and_rejects_one_over_it`; `sim_cluster_dynamo_byte_caps::batch_get_item_over_the_response_byte_cap_paginates_via_unprocessed_keys` |
+| `BatchWriteItem` | items, request size | 25 items, 16 MiB (the 1 MiB HTTP body is the tighter bound in practice) | Bounded at decode. `animus-dynamo` `batch_write_accepts_the_cap_and_rejects_one_over_it` |
+| `TransactWriteItems`/`TransactGetItems` | actions, bytes | 100 actions, 4 MiB | Bounded. `animus-dynamo` `transact_write_accepts_the_cap_and_rejects_one_over_it`, `transact_get_accepts_the_cap_and_rejects_one_over_it`; `sim_cluster_dynamo_byte_caps::transact_write_items_over_the_byte_cap_is_rejected_and_writes_nothing` |
+| Client listener frame (`read_frame_capped`) | one request frame | 16 MiB (`CLIENT_LISTENER_FRAME_CAP`), checked before allocation | Bounded. `client_frame_cap_tests::a_frame_over_a_listener_cap_is_refused_before_allocation`; real socket `tests/memory_bounds.rs::the_intra_and_client_listeners_refuse_oversized_frames` |
+| Intra listener frame | one forwarded request frame | 16 MiB (`INTRA_LISTENER_FRAME_CAP`, was 64 MiB). Largest legitimate frame is about 6 MiB, derivation in `lib.rs` and ADR 0080's 2026-12-09 amendment | Bounded (finding 4.4 closed). Same tests; `the_intra_cap_is_between_the_largest_legitimate_frame_and_the_ceiling` |
+| `animus_node::codec` `MAX_FRAME_LEN`, `read_frame` (response reads) | one frame read by a requester | 64 MiB, before allocation; a scan reply is held to about 4 MiB by the serving cap | Bounded. `tests/frame_cap.rs::read_frame_rejects_oversized_length_prefix`, `write_frame_rejects_an_over_cap_message` |
+| Per-listener connection count | tasks and buffers per listener | section 1 | Bounded. `tests/overload.rs::connections_over_the_cap_get_503_and_service_recovers` |
+| In-flight DynamoDB requests | concurrent executing requests | section 1 | Bounded. `tests/overload.rs::requests_over_the_inflight_bound_are_shed_and_service_recovers` |
+| Node `QueuedBytes` budget | bytes parked in queues on the client path | section 1 | Bounded. `tests/overload.rs::a_small_queued_bytes_budget_bounds_a_large_write_flood` |
+| Raft `InstallSnapshot` | one chunk | 64 KiB (`SNAPSHOT_CHUNK_BYTES`), streamed chunked | Bounded. `animus-control` `install_snapshot::follower_catches_up_via_multi_chunk_snapshot` (asserts every chunk) |
+| Raft `AppendEntries` | entries per message | 512 (`MAX_APPEND_ENTRIES_BATCH`); not a byte bound | Bounded by count. `animus-control` `install_snapshot::append_entries_batches_never_exceed_the_entry_bound` |
+| `ProdEnv` inbox per stream (demux) | queued frames and bytes per stream | `InboxCap`; oldest dropped past it, `demux_frames_dropped_overflow` | Bounded. `animus-env` `prod::tests::inbox_cap_drops_oldest_frames_past_the_cap_and_counts_them` |
+| `ProdEnv` internal wire, `read_frames` | one frame's payload and sender id | 64 MiB payload and 1 KiB sender id (`check_frame_len`), before allocation | Bounded. `animus-env` `prod::tests::read_frames_rejects_oversized_payload_length`, `read_frames_rejects_oversized_sender_id_length` (finding 4.1 closed) |
+| `ProdEnv` accept-to-pump channel (`spawn_accept`) | frames between socket readers and the demux pump | bounded channel, 16384 (`ACCEPT_CHANNEL_CAP`); a full channel parks the reader (TCP back-pressure), no drop | Bounded. `animus-env` `prod::tests::read_frames_waits_when_the_accept_channel_is_full` |
+| Every other channel in production source | queue growth | none is unbounded | Bounded. `animus-test` `no_unbounded_channels::no_crate_source_creates_an_unbounded_channel` (the load generator's schedule queue in `animus-bench` is the one named exception: a client tool, not a server path) |
+| `SharedWal`/WAL group commit | pending append batch | one round per drain; size follows the Raft batch bound | Bounded transitively by `MAX_APPEND_ENTRIES_BATCH` (the `AppendEntries` test above) |
+| Streams `GetRecords` | records per call | `Limit` clamped to 1000 (`MAX_GET_RECORDS_LIMIT`) and the page size | Bounded. `dynamo_streams::tests::get_records_limit_is_clamped_to_the_aws_maximum` |
+| Export job | rows and bytes per in-memory chunk | `EXPORT_CHUNK_ROWS` 1000 rows and the 4 MiB scan cap per read | Bounded per chunk. `animus-test` `export_import_fault_corpus`; the whole-job object count is not bounded in memory (objects go to the store) |
+| Import job | per-line decode | one JSON line at a time | Bounded per line. `animus-test` `export_import_fault_corpus` |
+
+No `unbounded_channel`/`mpsc::unbounded` exists in production source outside the
+named exception (`no_unbounded_channels` pins it; it replaces the old `grep`).
+Std/other channels in the tree are `oneshot`.
 
 ## 3. Disk-full (D-7): implemented (R-01 (d), issue #1185)
 
@@ -352,26 +363,25 @@ healthy-quorum step-down described above, plus two read-path changes:
 - SimEnv injects ENOSPC on reads as well, so a `StopRestart` during a 100%
   window would read an empty WAL; the corpus never combines the two.
 
-## 4. Findings to triage (not fixed here)
+## 4. Findings
 
-1. **Unbounded allocation from a peer frame** (`animus-env/src/prod.rs`,
-   `read_frames`): `from_len` and `len` are peer-supplied `u32`s fed straight to
-   `vec![0u8; n]`. A peer that can reach the internal port (any host when TLS is
-   off) can force a 4 GiB allocation per frame and per connection. The internal
-   port is peer-facing and unauthenticated unless mutual TLS is configured. Fix:
-   cap `len` (the largest legitimate frame is a 64 KiB snapshot chunk plus
-   overhead, or a 512-entry append) and `from_len` (node ids are short) and drop
-   the connection above it. Needs its own PR and test.
+All closed (D-6, 2026-12-09). Kept for the record.
+
+1. ~~Unbounded allocation from a peer frame~~ (`animus-env` `read_frames`): capped
+   by `check_frame_len` (64 MiB payload, 1 KiB sender id) before allocation.
 2. ~~Disk-full is a silent group death~~ fixed for the WAL path and the LSM-engine path (section 3).
-3. `Query`/`Scan` byte cap is applied at the coordinator after the per-tablet
-   scan RPC returns, so one tablet round trip can still materialize more than a
-   page of raw pairs (already noted in `crates/animusd/CLAUDE.md`).
-4. ~~Client/intra protocol frame bound~~ fixed for the client listener (16 MiB, ADR 0080); the intra listener keeps 64 MiB. Was: 64 MiB frame bound times `max_peer_connections`
-   (16384) is a large theoretical buffer; consider a lower per-frame bound for
-   the client port.
-5. ~~The `ProdEnv` accept-to-pump `unbounded_channel`~~ now a bounded channel (16384, ADR 0080). Was: one pump drains it, and the
-   demux behind it is capped, but a stalled pump (lock contention) would let it
-   grow. Replace with a bounded channel and drop-oldest accounting.
-6. ~~No idle/slow-header timeout on any HTTP listener~~ fixed (ADR 0080 section 5). Was: none on any HTTP listener (slot exhaustion by a slow
-   client, section 1).
-7. Admin and console listeners are unauthenticated. The admin handlers now have an in-flight gate (ADR 0080); the console handler is still covered only by its connection cap.
+3. ~~`Query`/`Scan` byte cap applied at the coordinator after the per-tablet RPC~~:
+   the serving replica now stops at `max_bytes` (4 MiB) and reads the engine in
+   windows (ADR 0080's 2026-12-09 amendment).
+4. ~~Client/intra protocol frame bound~~: 16 MiB on both listeners (the intra one
+   was 64 MiB).
+5. ~~The `ProdEnv` accept-to-pump `unbounded_channel`~~ now a bounded channel (16384, ADR 0080).
+6. ~~No idle/slow-header timeout on any HTTP listener~~ fixed (ADR 0080 section 5).
+7. ~~Admin and console listeners covered by a connection cap only~~: an in-flight
+   gate on admin handlers (ADR 0080), idle and header timeouts on both, and a
+   header-size bound (64 KiB admin, 16 KiB console). Both listeners remain
+   unauthenticated by design; that is a deployment concern (`NetworkPolicy`, TLS).
+
+Residual, by design: Raft `AppendEntries` is bounded by entry count, not bytes,
+so the `Network` wire keeps a 64 MiB payload ceiling; one engine window (about
+1 MiB) is the transient of a capped scan.

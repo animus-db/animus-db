@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use animus_control::raft::SNAPSHOT_CHUNK_BYTES;
+use animus_control::raft::{MAX_APPEND_ENTRIES_BATCH, SNAPSHOT_CHUNK_BYTES};
 use animus_control::{MetaCommand, NodeStatus, RaftCore, RaftMsg, RaftNode};
 use animus_env::{Nanos, NodeId, nid};
 use animus_sim::{SimEnv, Simulator};
@@ -220,8 +220,15 @@ fn follower_catches_up_via_multi_chunk_snapshot() {
         assert!(steps < 1000, "chunk exchange did not terminate");
         let mut next: Vec<(NodeId, RaftMsg)> = Vec::new();
         for (to, msg) in pending {
-            if let RaftMsg::InstallSnapshot { offset, .. } = &msg {
+            if let RaftMsg::InstallSnapshot { offset, data, .. } = &msg {
                 offsets_sent.insert(*offset);
+                // D-6 (`docs/resource-bounds.md` section 2): one chunk is
+                // never larger than `SNAPSHOT_CHUNK_BYTES`.
+                assert!(
+                    data.len() <= SNAPSHOT_CHUNK_BYTES,
+                    "an InstallSnapshot chunk of {} bytes exceeds the {SNAPSHOT_CHUNK_BYTES}-byte bound",
+                    data.len()
+                );
             }
             // Deliver to the right core and collect its replies.
             let replies = if to == nid(1) {
@@ -795,4 +802,76 @@ fn duplicate_install_snapshot_ack_does_not_resend_the_outstanding_chunk() {
         "progress after duplicates must still ship the next chunk (got {} message(s))",
         next.len()
     );
+}
+
+/// D-6 (`docs/resource-bounds.md` section 2): an `AppendEntries` never carries
+/// more than `MAX_APPEND_ENTRIES_BATCH` entries, however far behind the
+/// follower is. A fresh follower is a few thousand entries behind a leader
+/// whose log is not compacted, so the catch-up must take several messages, each
+/// within the bound, and still converge.
+#[test]
+fn append_entries_batches_never_exceed_the_entry_bound() {
+    let pair: [NodeId; 2] = [nid(0), nid(1)];
+    let now = Nanos(1_000_000_000);
+    let mut leader: RaftCore = RaftCore::new(nid(0), &pair, Nanos(0), 7);
+    let _ = leader.tick(now, 7);
+    let _ = leader.handle(
+        nid(1),
+        RaftMsg::PreVoteResp {
+            term: leader.term() + 1,
+            granted: true,
+        },
+        now,
+        7,
+    );
+    let _ = leader.handle(
+        nid(1),
+        RaftMsg::RequestVoteResp {
+            term: leader.term(),
+            granted: true,
+        },
+        now,
+        7,
+    );
+    assert!(leader.is_leader(), "node 0 should have won the election");
+    let n = (MAX_APPEND_ENTRIES_BATCH * 4 + 100) as u64;
+    for i in 0..n {
+        let _ = leader.propose(upsert(i));
+    }
+    leader.mark_durable_through(leader.last_log_index());
+
+    let mut follower: RaftCore = RaftCore::new(nid(1), &pair, Nanos(0), 7);
+    let mut max_entries = 0usize;
+    let mut appends_with_entries = 0usize;
+    let mut pending: Vec<(NodeId, RaftMsg)> = leader.tick(Nanos(now.0 + 1_000_000_000), 7);
+    let mut steps = 0;
+    while !pending.is_empty() {
+        steps += 1;
+        assert!(steps < 10_000, "catch-up did not terminate");
+        let mut next: Vec<(NodeId, RaftMsg)> = Vec::new();
+        for (to, msg) in pending {
+            if let RaftMsg::AppendEntries { entries, .. } = &msg {
+                max_entries = max_entries.max(entries.len());
+                appends_with_entries += usize::from(!entries.is_empty());
+            }
+            let replies = if to == nid(1) {
+                let r = follower.handle(nid(0), msg, now, 7);
+                follower.mark_durable_through(follower.last_log_index());
+                r
+            } else {
+                leader.handle(nid(1), msg, now, 7)
+            };
+            next.extend(replies);
+        }
+        pending = next;
+    }
+    assert!(
+        max_entries <= MAX_APPEND_ENTRIES_BATCH,
+        "an AppendEntries carried {max_entries} entries, over the {MAX_APPEND_ENTRIES_BATCH} bound"
+    );
+    assert!(
+        appends_with_entries >= 4,
+        "{n} entries cannot fit in {appends_with_entries} bounded messages"
+    );
+    assert_eq!(follower.last_log_index(), leader.last_log_index());
 }

@@ -474,6 +474,21 @@ pub enum ClientRequest {
         /// always been.
         #[serde(default)]
         stale: bool,
+        /// D-6 (`docs/resource-bounds.md` finding 4.3, ADR 0080 amendment):
+        /// the **serving-side byte cap**. The serving replica stops reading
+        /// and shipping once the collected key+value bytes exceed this (the
+        /// crossing row is included, so progress is guaranteed). A result
+        /// whose key+value total is `> max_bytes` is therefore *possibly
+        /// truncated*: the receiver treats the range as not exhausted and
+        /// resumes after the last key. `None` (the absent field) is the
+        /// uncapped scan this has always been, and is skipped when
+        /// serialized so an uncapped request encodes byte-identically.
+        /// **Mixed-version safe without a gate:** a replica that predates the
+        /// field ignores it and serves the whole range, which the self-
+        /// describing rule above handles; a caller that predates it never
+        /// sets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
     },
     /// **Internal seal-trigger RPC — never sent bare, only wrapped in
     /// [`Forwarded`](Self::Forwarded)** (ADR 0042/0043, round-3 sealer PR):
@@ -776,6 +791,21 @@ pub enum ClientRequest {
         /// always been.
         #[serde(default)]
         stale: bool,
+        /// D-6 (`docs/resource-bounds.md` finding 4.3, ADR 0080 amendment):
+        /// the **serving-side byte cap**. The serving replica stops reading
+        /// and shipping once the collected key+value bytes exceed this (the
+        /// crossing row is included, so progress is guaranteed). A result
+        /// whose key+value total is `> max_bytes` is therefore *possibly
+        /// truncated*: the receiver treats the range as not exhausted and
+        /// resumes after the last key. `None` (the absent field) is the
+        /// uncapped scan this has always been, and is skipped when
+        /// serialized so an uncapped request encodes byte-identically.
+        /// **Mixed-version safe without a gate:** a replica that predates the
+        /// field ignores it and serves the whole range, which the self-
+        /// describing rule above handles; a caller that predates it never
+        /// sets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
     },
     /// A CP op **forwarded** from a node that received it but does not host the CP
     /// group leader, to the leader's node (ADR 0017 #3b cross-process routing). The

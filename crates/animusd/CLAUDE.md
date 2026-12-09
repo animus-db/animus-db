@@ -4872,16 +4872,22 @@ route below the edge through the same `ClientCtx` CP primitives.
   whichever stops the page first wins; and `Select: COUNT` pages by it too
   (a page can come back with zero `Items` yet still carry
   `LastEvaluatedKey`, matching AWS's well-known `FilterExpression`
-  surprise). **This is coordinator-only**: `ClientCtx::cp_scan`/
-  `cp_scan_kind`/`cp_scan_kind_table` already carry an item-*count* budget
-  (`limit: Option<usize>`) down into the per-tablet scan RPC
-  (`CpGroup::linearizable_scan`, inside `animus-cp-data`), but a byte budget
-  does not ride along — an unbounded (`Limit`-less) `Scan`'s single
-  round-trip to a tablet can still fetch more than one evaluated page's
-  worth of raw pairs before the coordinator's own loop notices and stops
-  consuming them; a follow-up that wants defense at the tablet itself needs
-  to widen that RPC (and `animus-cp-data`'s own scan primitive) with a
-  byte-budget twin of `limit`, which this layer deliberately did not do.
+  surprise). **The tablet is capped too (D-6, resource-bounds finding
+  4.3):** every `Query`/`Scan` per-tablet read goes through
+  `ClientCtx::cp_scan_page`/`cp_scan_kind`/`cp_scan_kind_table` with
+  `max_bytes: Some(read_path::SCAN_RPC_MAX_BYTES)` (4 MiB), and the serving
+  replica (`RaftKvNode::linearizable_scan_capped`/`stale_scan_capped`/
+  `*_scan_kind_capped`, `ScanWindows` in `animus-cp-data`) walks the engine in
+  ~1 MiB windows and stops once it holds more than the cap (the crossing row
+  is included). The reply carries no flag: a total over the cap IS the
+  truncation signal (`read_path::scan_page_truncated`), so the paginators
+  (`paginated_*_examine`, export, `table_has_items`) treat it as "not
+  exhausted" and resume after the last key, and the fan-outs stop at the
+  first tablet that leaves the total above it. `Scan`/`KindScan.max_bytes` is an
+  additive field skipped when `None`: an older replica ignores it (uncapped
+  reply, handled by the same rule) and an older coordinator never sets it, so
+  no gate (ADR 0080 amendment 2026-12-09, fixture `client-frame/
+  v1-scan-max-bytes.bin`). The uncapped `cp_scan` is kept for tests only.
   `Select`/PartiQL `ExecuteStatement` `SELECT` inherit the cap for free —
   both reuse `run_query`/`run_scan`'s own response, the latter mapping
   `LastEvaluatedKey` to `NextToken` (`reshape_query_scan_response_to_

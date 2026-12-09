@@ -439,6 +439,7 @@ async fn decided_but_unresolved_record_survives_its_own_tablet_splitting_before_
                     reverse: false,
                     table: "txn_split_retire".to_string(),
                     stale: false,
+                    max_bytes: None,
                 },
             )
             .await
