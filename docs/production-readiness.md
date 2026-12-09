@@ -63,8 +63,8 @@ Harness: [`docs/soak.md`](soak.md). (It uses the chaos history recorder, not B-0
 
 | ID | Criterion | Status | Evidence | Owner |
 |---|---|---|---|---|
-| B-1 | Chaos scenarios run against real processes: process kill, network partition, clock skew, slow disk, disk full | Not met | Real-process harness `crates/animusd/tests/chaos.rs` covers process kill (incl. control leader, full power cut), network partition (incl. one-way), delay and SIGSTOP stall, see `docs/chaos.md`. Disk full now runs against real processes on real size-limited tmpfs mounts (`chaos_disk_full`, #1221; needs `CAP_SYS_ADMIN`, CI job `chaos-disk-full`, skips cleanly where mounting is not permitted); it found two real defects (F-1 and F-2 in `docs/chaos.md`, both since fixed). Still missing from the criterion: clock skew and slow disk (Kubernetes-only designs in `deploy/chaos/`, unvalidated) | b |
-| B-2 | Each scenario records a client history and passes the `animus-test` oracles | Partially met | History capture and oracle feed (`crates/animusd/tests/chaos_support/workload.rs`, oracles `crates/animus-test/src/check.rs`); the nightly `.github/workflows/chaos.yml` (scenarios plus `chaos-disk-full`) has been green on every scheduled run since 2026-10-31 after the txn/split root causes in `docs/chaos.md` F-2 were fixed. Missing: `docs/chaos.md` still lists Finding 1 as not confirmed end to end and Finding 2 (wrong error class for an unconditional write racing an intent) open, and the criterion names scenarios (clock skew, slow disk) that do not exist (B-1) | b |
+| B-1 | Chaos scenarios run against real processes: process kill, network partition, clock skew, slow disk, disk full | Partially met | Real-process harness `crates/animusd/tests/chaos.rs` covers process kill (incl. control leader, full power cut), network partition (incl. one-way), delay and SIGSTOP stall, see `docs/chaos.md`. Disk full runs on real size-limited tmpfs mounts (`chaos_disk_full`, #1221; CI job `chaos-disk-full`); it found two real defects (F-1 and F-2, both since fixed). **Clock skew** (`chaos_clock_skew`: libfaketime live wall-clock steps of +/-1 h and boot-time offsets of +/-10 min on the control leader and a seeded node, under the transaction workload) and **slow disk** (`chaos_slow_disk`: ext4 on a dm-delay device per node, delay switched live, one node then every node) are implemented and wired into the nightly `chaos.yml`. `chaos_clock_skew` passed locally (see `docs/chaos.md`); `chaos_slow_disk` could not run in the dev sandbox (no device-mapper in its kernel), so it is untested end to end. First nightly on a hosted runner pending; flips to Met when both are green there | b |
+| B-2 | Each scenario records a client history and passes the `animus-test` oracles | Partially met | History capture and oracle feed (`crates/animusd/tests/chaos_support/workload.rs`, oracles `crates/animus-test/src/check.rs`); the nightly `.github/workflows/chaos.yml` (scenarios plus `chaos-disk-full`) has been green on every scheduled run since 2026-10-31 after the txn/split root causes in `docs/chaos.md` F-2 were fixed. Missing: `docs/chaos.md` still lists Finding 1 as not confirmed end to end and Finding 2 (wrong error class for an unconditional write racing an intent) open, and the two new scenarios (clock skew, slow disk, B-1) have no nightly result yet | b |
 | B-3 | A failure reproducible from a seed is converted into a seeded sim corpus cell | Partially met | Policy in ADR 0074 section 1. The root causes the chaos runs exposed became red-before sim cells: `sim_cluster_auto_split` scenarios, `animus-cp-data` `txn_id_across_groups`, `split_tablet::a_txn_decision_ordered_after_the_fork_is_a_sealed_no_op`, `sim_cluster_dynamo_transact::coordinator_crash_recovers_when_the_survivors_clock_restarted_behind_the_record` (`docs/chaos.md`). Missing: Finding 1 itself (not seed-reproducible, ~1 in 12 smoke runs before the fixes) was never reduced to a cell; its tombstone-GC engine repro is "kept with the report, not committed" | b |
 | B-4 | A chaos leg runs in CI or nightly beside the `kind` e2e | Met | `.github/workflows/chaos.yml` (PR smoke + nightly, non-required) beside `.github/workflows/e2e-kind.yml` | b |
 
@@ -157,13 +157,12 @@ date. Waivers are re-reviewed at every release.
 Met: X-1 to X-11, A-4, B-4, C-1, C-2, C-4, C-5, D-1 to D-5, D-7, D-8, E-1, E-2 (control plane),
 E-4 to E-7, F-1, F-3, F-5, G-1, G-6, G-8.
 
-Partially met: A-1, B-2, B-3, C-3, D-6, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
+Partially met: A-1, B-1, B-2, B-3, C-3, D-6, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
 
 Pending-dependency: E-8 (needs B-01 published numbers and C-17 sizing guidance), F-2 (latency
 targets need B-01 and a latency histogram).
 
-Not met: A-2 and A-3 (no 7-day soak run), B-1 (no clock-skew or slow-disk scenario against real
-processes), E-9 (the game-day drill has never been executed), F-4 (no test that documented metric
+Not met: A-2 and A-3 (no 7-day soak run), E-9 (the game-day drill has never been executed), F-4 (no test that documented metric
 names exist).
 
 A `Partially met` row blocks beta exactly like `Not met`. The project is therefore **pre-alpha**.
