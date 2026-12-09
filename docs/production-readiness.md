@@ -121,10 +121,10 @@ SLO latency targets need B-01.
 | ID | Criterion | Status | Evidence | Owner |
 |---|---|---|---|---|
 | F-1 | A metrics endpoint, admin API and dashboard exist | Met | `crates/animusd/src/admin.rs` (`/admin/metrics`, `/admin/health`, `/admin/live`), `crates/animus-env/src/metrics.rs`, `docs/adr/0015-observability.md` | f |
-| F-2 | SLOs defined (availability; p99 latency per op class) | Pending-dependency | Availability SLO defined in `deploy/observability/README.md` (99.9% over 30 days, multiwindow burn-rate alerts and recording rules in `deploy/observability/animus-alerts.yml`). Missing: every p99 latency target per op class is "provisional pending B-01"; animusd exports no latency histogram, so latency is unmeasurable from the exposition (gap 1 there) | f |
-| F-3 | Alert rules shipped as Prometheus YAML plus a dashboard JSON | Met | `deploy/observability/animus-alerts.yml` (33 alerts plus recording rules), `deploy/observability/animus-dashboard.json`, `deploy/observability/README.md` | f |
+| F-2 | SLOs defined (availability; p99 latency per op class) | Pending-dependency | Availability SLO defined in `deploy/observability/README.md` (99.9% over 30 days, multiwindow burn-rate alerts and recording rules in `deploy/observability/animus-alerts.yml`). Latency is now measurable: the server-side histogram `dynamo_request_duration_seconds{op_class,status}` (`crates/animus-env/src/latency.rs`, ADR 0015 histogram amendment), p50/p99 recording rules, a dashboard latency row and `AnimusLatencyP99AboveTarget` (ships without target values), tested by `sim_cluster_admin::request_latency_histogram_lands_in_the_right_class`. Missing: every p99 target per op class is still "provisional pending B-01" (no published numbers, none invented), so no latency SLO number exists | f |
+| F-3 | Alert rules shipped as Prometheus YAML plus a dashboard JSON | Met | `deploy/observability/animus-alerts.yml` (34 alerts plus recording rules), `deploy/observability/animus-dashboard.json`, `deploy/observability/README.md` | f |
 | F-4 | A CI test asserts every metric name referenced in `docs/` and `website/` exists in `crates/animus-env/src/metrics.rs` and appears in `/admin/metrics` output | Not met | No test greps `docs/` or `website/` for metric names. Related tests only cover individual metrics (`crates/animusd/tests/metrics_endpoint.rs`); nothing checks the alert rules' metric names either | f |
-| F-5 | Each alert links to a runbook page | Met | All 33 alerts in `deploy/observability/animus-alerts.yml` carry a `runbook_url` and every target page (and the `node-down.md` anchor) exists under `docs/runbook/`, checked 2026-11-14. Nothing in CI keeps the links resolving | f |
+| F-5 | Each alert links to a runbook page | Met | All 34 alerts in `deploy/observability/animus-alerts.yml` carry a `runbook_url` and every target page (and the `node-down.md` anchor) exists under `docs/runbook/`, checked 2026-11-14. Nothing in CI keeps the links resolving | f |
 
 ## (g) Release engineering
 
@@ -160,7 +160,7 @@ E-4 to E-7, F-1, F-3, F-5, G-1, G-6, G-8.
 Partially met: A-1, B-2, B-3, C-3, D-6, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
 
 Pending-dependency: E-8 (needs B-01 published numbers and C-17 sizing guidance), F-2 (latency
-targets need B-01 and a latency histogram).
+targets need B-01 numbers; the latency histogram now exists).
 
 Not met: A-2 and A-3 (no 7-day soak run), B-1 (no clock-skew or slow-disk scenario against real
 processes), E-9 (the game-day drill has never been executed), F-4 (no test that documented metric

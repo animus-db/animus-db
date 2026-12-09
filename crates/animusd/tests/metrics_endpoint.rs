@@ -153,17 +153,29 @@ async fn metrics_endpoint_surfaces_control_plane_counters() {
     .expect("test timed out");
 
     // The body is the ADR 0015 text format: stable `name value` lines, the first
-    // being `control_elections_started`, the last the leadership gauge.
+    // being `control_elections_started`, the last plain line the leadership
+    // gauge; the typed request-latency histogram family (ADR 0015's histogram
+    // amendment) follows it.
     assert!(
         body.starts_with("control_elections_started "),
         "unexpected first line, body:\n{body}"
     );
     assert!(
-        body.trim_end().ends_with(&format!(
-            "control_is_leader {}",
-            parse_metric(&body, "control_is_leader").unwrap()
-        )),
-        "leadership gauge should be the last line, body:\n{body}"
+        body.split("# HELP ")
+            .next()
+            .unwrap()
+            .trim_end()
+            .ends_with(&format!(
+                "control_is_leader {}",
+                parse_metric(&body, "control_is_leader").unwrap()
+            )),
+        "leadership gauge should be the last plain line, body:\n{body}"
+    );
+    assert!(
+        body.contains("# TYPE dynamo_request_duration_seconds histogram\n")
+            && body.contains("dynamo_request_duration_seconds_bucket{op_class=\"write\",status=\"ok\",le=\"+Inf\"} ")
+            && body.contains("dynamo_request_duration_seconds_count{op_class=\"other\",status=\"error\"} "),
+        "histogram family missing, body:\n{body}"
     );
 
     // A real election happened: a candidate started and won an election, and the
