@@ -9153,6 +9153,11 @@ pub struct ClusterEdgeState<E: Env = DefaultEnv> {
     /// `hosting_ramp`). Lives here for the same zero-fan-out reason as
     /// `version`.
     hosting_ramp: animus_cp_data::host::HostingRampGauge,
+    /// The sender into this node's reconciler loop's tablet-recovery mailbox
+    /// (ADR 0077 phase 2, issue #1273): the admin action asks the loop that
+    /// owns the `Reconciler` to force-new-configuration recover one group.
+    /// `None` until the loop installs it (a control-only node never does).
+    tablet_recovery: Arc<Mutex<Option<animus_cp_data::host::TabletRecoveryTx>>>,
 }
 
 impl<E: Env> Default for ClusterEdgeState<E> {
@@ -9172,6 +9177,50 @@ impl<E: Env> ClusterEdgeState<E> {
             version: version_wiring::VersionState::default(),
             in_doubt_first_seen: Arc::new(Mutex::new(BTreeMap::new())),
             hosting_ramp: animus_cp_data::host::HostingRampGauge::default(),
+            tablet_recovery: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Install this node's tablet-recovery mailbox sender (called once where
+    /// the reconciler loop is assembled) and return the receiver half the
+    /// loop must drain.
+    pub(crate) fn install_tablet_recovery(&self) -> animus_cp_data::host::TabletRecoveryRx {
+        let (tx, rx) = animus_cp_data::host::tablet_recovery_channel();
+        *self
+            .tablet_recovery
+            .lock()
+            .expect("tablet_recovery poisoned") = Some(tx);
+        rx
+    }
+
+    /// Ask this node's reconciler loop to plan or apply a force-new-
+    /// configuration recovery of one tablet group (ADR 0077 phase 2).
+    /// `Err` is a refusal or a failure, already human-readable.
+    pub(crate) async fn request_tablet_recovery(
+        &self,
+        env: &E,
+        args: animus_cp_data::host::TabletRecoveryRequestArgs,
+    ) -> Result<animus_cp_data::host::TabletRecoveryReport, String> {
+        let tx = self
+            .tablet_recovery
+            .lock()
+            .expect("tablet_recovery poisoned")
+            .clone()
+            .ok_or_else(|| "this node runs no tablet host (no data role)".to_string())?;
+        let (reply, rx) = futures::channel::oneshot::channel();
+        tx.unbounded_send(animus_cp_data::host::TabletRecoveryRequest { args, reply })
+            .map_err(|_| "this node's tablet host is not running".to_string())?;
+        // The recovery waits for the group to stop (up to the reclaim stop
+        // timeout) and fsyncs; give it that and some margin.
+        let limit = animus_cp_data::host::RECLAIM_STOP_TIMEOUT + Duration::from_secs(20);
+        match futures::future::select(rx, Box::pin(env.sleep(limit))).await {
+            futures::future::Either::Left((Ok(result), _)) => result,
+            futures::future::Either::Left((Err(_), _)) => {
+                Err("the tablet host dropped the recovery request".to_string())
+            }
+            futures::future::Either::Right(_) => Err(format!(
+                "the tablet host did not answer within {limit:?}; the recovery may still be running"
+            )),
         }
     }
 
@@ -14764,6 +14813,20 @@ impl CpReconciler {
             CpReconciler::Mem(r) => r.fork_wake().await,
         }
     }
+
+    /// ADR 0077 phase 2 — see [`Reconciler::force_new_configuration`]'s doc;
+    /// answers the request on its own reply channel.
+    async fn force_new_configuration(
+        &mut self,
+        view: &MetadataView,
+        req: animus_cp_data::host::TabletRecoveryRequest,
+    ) {
+        let result = match self {
+            CpReconciler::Lsm(r) => r.force_new_configuration(view, &req.args).await,
+            CpReconciler::Mem(r) => r.force_new_configuration(view, &req.args).await,
+        };
+        let _ = req.reply.send(result);
+    }
 }
 
 /// How often [`tablet_host_reconciler_loop`] falls back to a plain poll when
@@ -14876,6 +14939,8 @@ const INPLACE_SPLIT_RECONCILE_INTERVAL: Duration = Duration::from_millis(50);
 /// release a data-only node's reconciler, ever.
 #[cfg(feature = "server")]
 async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconciler) {
+    // ADR 0077 phase 2: the mailbox the admin action reaches this loop by.
+    let mut recovery_rx = ctx.edge.install_tablet_recovery();
     let watch = ctx.control.metadata_watch();
     let mut last_seen = watch.latest();
     // ADR 0058 Train 2 rung 3 residue: whether the LAST snapshot this loop
@@ -14899,9 +14964,11 @@ async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconcile
         if let Some(wake) = reconciler.next_wake() {
             fallback = fallback.min(wake);
         }
+        let mut recovery_request = None;
         tokio::select! {
             _ = watch.changed(last_seen) => {}
             _ = tokio::time::sleep(fallback) => {}
+            req = futures::StreamExt::next(&mut recovery_rx) => { recovery_request = req; }
             // ADR 0058 Train 2 rung 4 layer 1: wake the instant ANY hosted
             // tablet's own apply task observes a local `SplitTablet` fork,
             // instead of waiting out this loop's own next scheduled tick
@@ -14950,6 +15017,9 @@ async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconcile
             regions,
             preferred_leader,
         };
+        if let Some(req) = recovery_request {
+            reconciler.force_new_configuration(&view, req).await;
+        }
         reconciler.tick(&view).await;
     }
 }
