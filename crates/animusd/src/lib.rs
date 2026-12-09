@@ -23576,6 +23576,11 @@ mod sim_cluster_seal_races;
 /// its pre-split rows (`SimCluster`).
 #[cfg(test)]
 mod sim_cluster_split_relocation;
+/// ADR 0077 phase 2 (issue #1273): force-new-configuration recovery of a
+/// tablet group that lost its voter majority (`SimCluster`, LSM). Knob
+/// `ANIMUS_TABLET_RECOVERY_SEEDS`.
+#[cfg(test)]
+mod sim_cluster_tablet_recovery;
 /// ADR 0065's own `SimEnv`-driven, virtual-time-only throttle-enforcement
 /// coverage, over the real `SimCluster` fixture — a sibling of
 /// `sim_cluster_corpus`, for the identical reason (needs `SimCluster`'s own

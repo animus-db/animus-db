@@ -3071,8 +3071,6 @@ impl<E: Env, S: StorageEngine + 'static> Reconciler<E, S> {
             ));
         }
         let replicas = t.replicas.clone();
-        let live = replicas.iter().filter(|r| !view.down.contains(*r)).count();
-        let majority = replicas.len() / 2 + 1;
         let wal_name = wal_file(tablet.0);
         let shared = self.shared_wal.clone();
         let target = |wal: &Option<Arc<SharedWal<KvCommand, KvState>>>| match wal {
@@ -3112,13 +3110,20 @@ impl<E: Env, S: StorageEngine + 'static> Reconciler<E, S> {
                 in_doubt_txns,
             });
         }
+        // The guard reads the group's own recorded voters (the survivor's
+        // WAL), not `Metadata`'s replica list: the control plane's repair pass
+        // may already have swapped the dead replicas for live ones, which
+        // says nothing about whether the *Raft group* can still commit.
+        let voters = &plan.old_voters;
+        let live = voters.iter().filter(|r| !view.down.contains(*r)).count();
+        let majority = voters.len() / 2 + 1;
         if live >= majority {
             return Err(format!(
-                "tablet {} still has a live majority per the failure detector \
-                 ({live} of {} replicas up, majority {majority}); recovery refused \
+                "tablet {} still has a live majority of its voters per the failure \
+                 detector ({live} of {} voters up, majority {majority}); recovery refused \
                  because it would discard writes a healthy group can commit",
                 tablet.0,
-                replicas.len()
+                voters.len()
             ));
         }
         if let Some(expected) = req.expect_last_log_index
