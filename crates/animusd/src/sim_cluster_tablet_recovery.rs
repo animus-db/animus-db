@@ -119,6 +119,19 @@ fn seeds() -> Vec<u64> {
     animus_test::corpus::shard_retain((0..k).map(|i| 0x7A_B1E7 + i).collect())
 }
 
+/// The one seed the controls run on (unsharded: shard 0 only).
+fn control_seed() -> Option<u64> {
+    if !animus_test::corpus::owns_unsharded() {
+        return None;
+    }
+    Some(
+        std::env::var("ANIMUS_SEED")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0x7A_B1E7),
+    )
+}
+
 fn cell_selected(name: &str) -> bool {
     std::env::var("ANIMUS_TABLET_RECOVERY_CELL")
         .ok()
@@ -729,7 +742,7 @@ fn control_strict_oracle_detects_the_lost_tail() {
         return;
     }
     let cell = CELLS.iter().find(|c| c.lagging).expect("lagging cell");
-    let seed = seeds()[0];
+    let Some(seed) = control_seed() else { return };
     let o = run_cell(cell, seed);
     assert!(
         !o.lost.is_empty(),
@@ -744,7 +757,7 @@ fn control_a_healthy_group_is_refused() {
     if !cell_selected("healthy_refused") {
         return;
     }
-    let seed = seeds()[0];
+    let Some(seed) = control_seed() else { return };
     let hint = format!("seed={seed} control=healthy_refused");
     let mut s = setup(seed, &hint);
     let (tablet, survivor) = (s.tablet, s.survivor);
@@ -789,7 +802,7 @@ fn control_cas_before_the_wal_rewrite_wedges_the_group() {
     if !cell_selected("cas_first") {
         return;
     }
-    let seed = seeds()[0];
+    let Some(seed) = control_seed() else { return };
     let hint = format!("seed={seed} control=cas_first");
     let mut s = setup(seed, &hint);
     let cell = &CELLS[0];

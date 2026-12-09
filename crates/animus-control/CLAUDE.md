@@ -3330,14 +3330,18 @@ stays the literal `[1, 2]`. Cell: animusd `sim_cluster_mixed_version_corpus`
 `WalRecord::Hard` (term + `RECOVERY_TERM_JUMP`) and a config-bearing no-op
 `Append` naming the survivor as sole voter. No new format (ADR 0073), so no tag or
 fixture. `apply` needs a `DataLossAcknowledged` token and re-plans first
-(`PlanChanged` if the WAL moved). Generic over `RaftCore<C, S>` (tablet groups are
-phase 2) but only `CONTROL_WAL_FILE` is wired; the CLI is `animusd recover-control`
+(`PlanChanged` if the WAL moved). Generic over `RaftCore<C, S>` and over the WAL
+addressed (`WalTarget`: a plain file, or one tablet's records in the shared `SWL1` WAL
+via the live `SharedWal`, whole-file backup through `SharedWal::copy_file`,
+`plan_target`/`apply_target`; ADR 0077 phase 2, driven by `animus-cp-data`'s
+`Reconciler::force_new_configuration`); the control CLI is `animusd recover-control`
 (`crates/animusd/src/control_recover.rs`). A non-empty recovered WAL takes the
 `recovered` boot path, so the ADR 0009 genesis-vs-wiped cluster check never runs on
 the survivor. Stale un-wiped voters are fenced by the term jump plus `Removed`
 (`RaftNode::removed_by_leader`) but must still be wiped to be re-admitted. Tests:
 `tests/it/force_new_configuration.rs` (`ANIMUS_FORCE_RECOVER_SEEDS`, `ANIMUS_SEED`
 replay). Its restarts use `sim.stop` + fresh `RaftNode::start` on the retained engine.
+`tests/it/force_new_configuration_shared.rs` covers the shared-WAL target.
 
 ## Leader rebalance-plan cache (issue #1192, ADR 0029's 2026-10-11 amendment)
 
