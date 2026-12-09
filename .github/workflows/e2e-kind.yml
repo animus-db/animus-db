@@ -23,9 +23,17 @@ on:
       - "scripts/e2e-kind.sh"
       - "scripts/e2e-federation-kind.sh"
       - ".github/workflows/e2e-kind.yml"
+  # `release.yml` calls this workflow on a `v*` tag and its publish jobs `needs`
+  # it, so a release depends on every leg below, including the Kubernetes
+  # compat legs (production-readiness G-7). In a called workflow
+  # `github.event_name` is the caller's (`push`), so `e2e-kind-k8s-compat` runs.
+  workflow_call:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # NOT `${{ github.workflow }}`: in a called workflow that is the CALLER's
+  # name, which would put this run in release.yml's own concurrency group
+  # (`cancel-in-progress: false`, so the call would wait on its caller forever).
+  group: e2e-kind-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

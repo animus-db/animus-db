@@ -4,7 +4,14 @@ name: release
 # the checklist live in docs/release.md; the container images are built,
 # signed and attested by image.yml on the same `v*` tag.
 #
-#   1. verify  - the tag must equal the workspace version (`v` + version).
+#   1. verify  - the tag must equal the workspace version (`v` + version) and
+#                CHANGELOG.md must have a non-empty `## [<version>]` section
+#                (scripts/check-changelog-entry.sh, production-readiness G-2;
+#                pre-releases need their own section too).
+#   1b. platform-e2e - calls e2e-kind.yml (every kind leg, including the
+#                Kubernetes 1.32/1.33 compat legs). The arm64 build + smoke-run
+#                is the `build` matrix below. charts and publish `needs` both
+#                (production-readiness G-7).
 #   2. build   - linux/amd64 + linux/arm64 release binaries, built in the same
 #                `rust:1.96-bookworm` image the Dockerfile uses so the glibc
 #                floor (2.36) matches the container runtime stage.
@@ -52,10 +59,18 @@ jobs:
           [ "$tag" = "v${want}" ] \
             || { echo "tag ${tag} does not match Cargo.toml version v${want}"; exit 1; }
           echo "version=${want}" >> "$GITHUB_OUTPUT"
+          scripts/check-changelog-entry.sh "$want"
           case "$want" in
             *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
             *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
+
+  # G-7: the supported-platform legs gate the release. Reusable-workflow call,
+  # the same mechanism ci.yml uses for chaos/fuzz.
+  platform-e2e:
+    name: platform e2e
+    needs: verify
+    uses: ./.github/workflows/e2e-kind.yml
 
   build:
     name: build (${{ matrix.arch }})
@@ -112,7 +127,7 @@ jobs:
   # Not exercised by a real tag push yet.
   charts:
     name: publish helm charts
-    needs: verify
+    needs: [verify, platform-e2e, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -150,7 +165,7 @@ jobs:
 
   publish:
     name: sign and publish
-    needs: [verify, build]
+    needs: [verify, build, platform-e2e, charts]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub release
