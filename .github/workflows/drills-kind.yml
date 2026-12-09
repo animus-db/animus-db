@@ -1,0 +1,91 @@
+name: drills-kind
+
+# Operational drills (docs/production-readiness.md E-9, E-3, E-2) on a real
+# `kind` cluster, nightly and on demand: the scriptable items of
+# docs/runbook/game-day.md, the backup/restore/PITR drill against an
+# in-cluster S3 endpoint, and the control-plane quorum-loss drill with
+# `animusd recover-control`. Driven by scripts/drill-kind.sh, which installs
+# the operator and the cluster with the Helm charts (deploy/helm). Too heavy
+# for the per-push e2e jobs, so it follows upgrade-kind-nightly.yml.
+on:
+  schedule:
+    # 05:37 UTC nightly (after corpus-deep 03:17 and upgrade-kind 04:07).
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+    inputs:
+      legs:
+        description: "Comma-separated legs (empty = all; see scripts/drill-kind.sh)"
+        required: false
+        default: ""
+      items:
+        description: "Items loaded into the orders table"
+        required: false
+        default: "10000"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  KIND_VERSION: v0.30.0
+
+jobs:
+  drills:
+    name: drills-kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/share/boost
+          df -h /
+
+      - name: Install kind
+        run: |
+          curl -Lo ./kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+          kind version
+
+      - name: Tool versions (helm, kubectl and jq ship on ubuntu-latest)
+        run: |
+          helm version --short
+          kubectl version --client
+          jq --version
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the animusd image
+        run: docker build -t animusd:e2e .
+
+      - name: Build the operator image
+        run: docker build --target runtime-operator -t animus-operator:e2e .
+
+      - name: Run the drills
+        env:
+          ANIMUSD_IMAGE: animusd:e2e
+          OPERATOR_IMAGE: animus-operator:e2e
+          DRILL_LEGS: ${{ github.event.inputs.legs }}
+          DRILL_ITEMS: ${{ github.event.inputs.items }}
+          DRILL_REPORT_DIR: ${{ runner.temp }}/drill-report
+        run: |
+          # Empty dispatch inputs (and the schedule) mean the script defaults.
+          [ -n "${DRILL_LEGS}" ] || unset DRILL_LEGS
+          [ -n "${DRILL_ITEMS}" ] || unset DRILL_ITEMS
+          bash scripts/drill-kind.sh
+
+      - name: Upload drill logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drill-report
+          path: ${{ runner.temp }}/drill-report
+          if-no-files-found: warn

@@ -6,6 +6,13 @@ owns `Metadata`: membership, the tablet map and replica sets, the schema
 catalog, the backup catalog, credentials. Losing a majority of its voters
 stops all metadata change. Conventions are in [README.md](README.md).
 
+> **Automated, first run pending.** `scripts/drill-kind.sh` legs `quorum-loss` (the recoverable
+> case) and `recover-control` (the permanent-loss case: dry run on every voter, pick the highest
+> last index, wipe the others' PVCs, run with `--acknowledge-data-loss` twice, start the survivor,
+> assert one voter and the schema catalog, regrow through the operator) run both on a real `kind`
+> cluster nightly (job `drills-kind`). The drill is "executed" once the first scheduled run is
+> green; until then the Maturity line below stands.
+
 ## Is there really no quorum?
 
 ```sh
