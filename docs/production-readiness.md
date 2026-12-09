@@ -123,7 +123,7 @@ SLO latency targets need B-01.
 | F-1 | A metrics endpoint, admin API and dashboard exist | Met | `crates/animusd/src/admin.rs` (`/admin/metrics`, `/admin/health`, `/admin/live`), `crates/animus-env/src/metrics.rs`, `docs/adr/0015-observability.md` | f |
 | F-2 | SLOs defined (availability; p99 latency per op class) | Pending-dependency | Availability SLO defined in `deploy/observability/README.md` (99.9% over 30 days, multiwindow burn-rate alerts and recording rules in `deploy/observability/animus-alerts.yml`). Missing: every p99 latency target per op class is "provisional pending B-01"; animusd exports no latency histogram, so latency is unmeasurable from the exposition (gap 1 there) | f |
 | F-3 | Alert rules shipped as Prometheus YAML plus a dashboard JSON | Met | `deploy/observability/animus-alerts.yml` (33 alerts plus recording rules), `deploy/observability/animus-dashboard.json`, `deploy/observability/README.md` | f |
-| F-4 | A CI test asserts every metric name referenced in `docs/` and `website/` exists in `crates/animus-env/src/metrics.rs` and appears in `/admin/metrics` output | Not met | No test greps `docs/` or `website/` for metric names. Related tests only cover individual metrics (`crates/animusd/tests/metrics_endpoint.rs`); nothing checks the alert rules' metric names either | f |
+| F-4 | A CI test asserts every metric name referenced in `docs/` and `website/` exists in `crates/animus-env/src/metrics.rs` and appears in `/admin/metrics` output | Met | `crates/animusd/src/sim_cluster_admin.rs::metric_references_exist_in_exposition` (animusd `--lib` nextest tier, every push): boots a `SimCluster`, asserts the real `/metrics` exposition, `/admin/metrics` and `Metric::ALL` (+ `control_is_leader`) expose the same names (every metric is always exposed, value 0 until recorded, so no fresh-node gap), then scans `docs/`, `website/`, `deploy/observability/` (strict: alert/recording rules, dashboard), `deploy/helm/` and `deploy/operator/`; unknown names fail the test. No histograms exist, so there is no `_bucket`/`_sum`/`_count` suffix handling: such a name is reported as unknown. Prometheus scrapes `/metrics`; `/admin/metrics` is the JSON view of the same counters | f |
 | F-5 | Each alert links to a runbook page | Met | All 33 alerts in `deploy/observability/animus-alerts.yml` carry a `runbook_url` and every target page (and the `node-down.md` anchor) exists under `docs/runbook/`, checked 2026-11-14. Nothing in CI keeps the links resolving | f |
 
 ## (g) Release engineering
@@ -155,7 +155,7 @@ date. Waivers are re-reviewed at every release.
 ## Summary (2026-11-14)
 
 Met: X-1 to X-11, A-4, B-4, C-1, C-2, C-4, C-5, D-1 to D-5, D-7, D-8, E-1, E-2 (control plane),
-E-4 to E-7, F-1, F-3, F-5, G-1, G-6, G-8.
+E-4 to E-7, F-1, F-3, F-4, F-5, G-1, G-6, G-8.
 
 Partially met: A-1, B-2, B-3, C-3, D-6, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
 
@@ -163,8 +163,7 @@ Pending-dependency: E-8 (needs B-01 published numbers and C-17 sizing guidance),
 targets need B-01 and a latency histogram).
 
 Not met: A-2 and A-3 (no 7-day soak run), B-1 (no clock-skew or slow-disk scenario against real
-processes), E-9 (the game-day drill has never been executed), F-4 (no test that documented metric
-names exist).
+processes), E-9 (the game-day drill has never been executed).
 
 A `Partially met` row blocks beta exactly like `Not met`. The project is therefore **pre-alpha**.
 Rows that need an external event rather than more code: G-2 to G-5 and G-9 flip with the first

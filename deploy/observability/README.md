@@ -152,7 +152,9 @@ Planned pages: `node-down`, `quorum-risk`, `control-plane-leader`,
 (runs in the `animusd --lib` nextest tier on every push) boots a `SimCluster`,
 renders the real `ClientCtx::metrics_text()` exposition (the string `GET
 /metrics` serves) and `/admin/metrics`, asserts they and `Metric::ALL` agree,
-then scans `docs/`, `website/` and this directory:
+then scans `docs/`, `website/`, `deploy/helm/`, `deploy/operator/` and this directory
+(the Helm charts and operator manifests reference no metric today; they are scanned so a
+future reference is checked, as prose):
 
 * In this directory (strict) every identifier whose first `_` segment is a
   metric family prefix must be an exposed metric. Recording rules contain `:`
