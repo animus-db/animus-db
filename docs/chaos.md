@@ -319,6 +319,21 @@ now also opens once the recovering node has itself watched the transaction in do
 (`ClusterEdgeState::in_doubt_grace_elapsed`). Regression:
 `sim_cluster_dynamo_transact::coordinator_crash_recovers_when_the_survivors_clock_restarted_behind_the_record`.
 
+**Finding 4 (resolved, #1451): a gate-violation `debug_assert!` panicked node n0 in `chaos_kill` (nightly
+2026-11-30, `ANIMUS_CHAOS_SEED=18761546280943`).** Log: `gate violation on client_request: NodeCapacity is
+closed`, from `encode_client_frame_gated<ClientRequest>` inside a relayed `ProposeSchema`. All other oracles
+were clean. **Root cause:** `repair_settled_tick` (ADR 0079 step 6) judged `Gate::NodeCapacity` on the applied
+`Metadata` it had just read (`capacity_gate_open()`), then relayed `RepairSettled` to the control leader. The
+relay's send-site check reads the node-level `ClusterFeatures` handle instead, which only the version feeder
+refreshes (on its own tick) and which starts at the floor in a restarted process, so a node killed and
+restarted by the harness could emit before its feeder's first pass. In a release build the relay refuses the
+report (the pacer's TTL then frees the slot); in a debug/test build it panics. The tick now re-reads the view
+into the handle before emitting (as `relay_gate_verdict` and `sync_node_capacity` already did) and waits a tick
+if the handle is still closed. Regression (ADR 0074 section 1, chaos finding to seeded sim cell):
+`sim_cluster_repair_settled::a_report_tick_ahead_of_the_version_feeder_refreshes_the_gate_instead_of_violating_it`
+(a control-follower tablet leader with a never-fed edge `VersionState`; `SimRelayClient` does not run the
+production send-site gate, so the test asserts the handle the gate reads).
+
 The CI smoke is kept as is (non-required workflow): it will go red intermittently until Finding 1
 is fixed, which is the intended signal.
 
