@@ -991,21 +991,6 @@ pub(super) mod fuzz_shims {
 
     /// Decode a CRC-stripped data block (`tag || payload`) with the v1 decoder.
     pub fn block_v1(framed: &[u8]) -> Result<usize> {
-        // KNOWN ISSUE (R-01 (c) finding, fuzz/known-issues.tsv): `decode_block_v1`
-        // hands an LZ4 block's untrusted 4-byte size prefix straight to
-        // `lz4_flex::decompress_size_prepended`, which allocates that many bytes
-        // up front (a CRC-valid hostile block makes a ~4 GiB allocation). The
-        // fix belongs in `decode_block_v1` (bound the claimed size by a real
-        // block cap); until it lands this guard keeps the fuzz target from
-        // re-finding it every run. Remove the guard in the fix PR.
-        if let Some((&BLOCK_LZ4, payload)) = framed.split_first()
-            && let Some(prefix) = payload.get(..4)
-            && u32::from_le_bytes(prefix.try_into().unwrap()) > (1 << 24)
-        {
-            return Err(StorageError::Backend(
-                "fuzz guard: lz4 size prefix over 16 MiB (known issue)".into(),
-            ));
-        }
         decode_block_v1(framed).map(|r| r.len())
     }
 
