@@ -3560,3 +3560,17 @@ Lesson: `docs/lessons/code-patterns/2026-10-23-a-control-plane-install-must-hold
 ## `Gate::TxnSettled`, `MAX_SUPPORTED = 10` (issue #1380)
 
 The tenth gate (cluster version 10) guards the data-plane `TxnSettle`/`TxnReap` commands (`animus-cp-data`'s `gates.rs` row). `sim_versions.rs` has a `Release(10)` column and a `TxnSettled` row; literal-9 tests were moved to 10. ADR 0073's 2026-10-27 amendment.
+
+## InstallSnapshot transfer gotchas (issue #1468)
+
+- Acks carry no image identity. A follower that gets a nonzero-offset chunk of a
+  newer image than its buffer must drop the buffer and ack offset 0
+  (`handle_install_snapshot`); echoing the stale buffer length is an exact
+  duplicate ack, which ships nothing (#1362), so the transfer wedges. Regression:
+  `install_snapshot.rs::a_stale_ack_after_the_base_moves_does_not_wedge_the_transfer`.
+- The heartbeat `Backoff` counts the ack path's send as attempt 0
+  (`SNAPSHOT_FRESH_CHUNK_BACKOFF_START`), so a chunk is not duplicated on the very
+  next tick. Regression: `heartbeat_does_not_duplicate_a_chunk_the_ack_path_just_shipped`.
+- `prod_liveness`'s "node2 snap=0 applied=0" does not mean nothing arrived: the
+  snapshot index moves only when the whole image installs.
+
