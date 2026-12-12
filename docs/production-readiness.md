@@ -74,7 +74,7 @@ Harness: [`docs/soak.md`](soak.md). (It uses the chaos history recorder, not B-0
 |---|---|---|---|---|
 | C-1 | A `cargo-fuzz` target exists for every untrusted parser: DynamoDB JSON request decode, UpdateExpression/ConditionExpression/projection parsers, PartiQL lexer/parser, SigV4 header/credential parsing, the HTTP request parser | Met | `fuzz/fuzz_targets/{dynamo_request,dynamo_expressions,partiql,http_sigv4,net_frames}.rs`; stable smoke `fuzz/tests/smoke.rs`; see `fuzz/README.md` | c |
 | C-2 | A fuzz target exists for each durable-format decoder with a `legacy` seam (LSM WAL/SSTable/manifest, Raft WAL/snapshot, RaftKV codec, segment and backup chunk codecs, encryption envelope), seeded from the golden fixtures | Met | `fuzz/fuzz_targets/{lsm_formats,control_formats,cp_data_formats,encryption_envelope,item_codecs}.rs`, seeded in place from `crates/*/tests/fixtures/formats/` via `fuzz/seeds.tsv` | c |
-| C-3 | Property held: never panic, never allocate unboundedly, decode-or-named-error | Partially met | The LZ4 size-prefix allocation is fixed in `animus-storage`: `decompress_lz4_block` in `crates/animus-storage/src/lsm/sstable.rs` bounds the declared size by 255x the compressed length. Missing: the fenced guard in `fuzz_shims::block_v1` (same file) and the matching note in `fuzz/known-issues.tsv` are still in place, so no fuzz run has exercised the property unguarded; the property flips to held when the guard is removed and a long run is clean | c |
+| C-3 | Property held: never panic, never allocate unboundedly, decode-or-named-error | Met | The LZ4 size-prefix allocation is fixed in `animus-storage` (`decompress_lz4_block` in `crates/animus-storage/src/lsm/sstable.rs` bounds the declared size by 255x the compressed length), the fenced guard in `fuzz_shims::block_v1` and its `fuzz/known-issues.tsv` note are removed, and an unguarded run was clean (2026-12-09): `cargo +nightly fuzz run lsm_formats -- -fork=2 -max_total_time=2100 -timeout=20 -rss_limit_mb=2048 -malloc_limit_mb=1024 -max_len=65536` from the seed corpus, 35 minutes on 2 workers, about 5.2 million executions, oom/timeout/crash 0/0/0; `fuzz/` stable smoke green. The nightly `fuzz.yml` continues the run (now also with `-malloc_limit_mb=1024`) | c |
 | C-4 | A short fuzz smoke (about 60 s per target) runs per push and long runs nightly | Met | `.github/workflows/fuzz.yml`: 60 s per target on push (green on `main` 2026-11-14) and a long nightly matrix (scheduled runs green 2026-11-08 to 2026-11-14); `fuzz` is part of the `gates` aggregate in `ci.yml` | c |
 | C-5 | Every crash found becomes a regression test (format-decoder crashes are filed as bugs under the green invariant) | Met | The one finding so far (the LZ4 size-prefix allocation) has its regression test, `lz4_block_with_hostile_size_prefix_is_rejected_without_allocating` (+ `maximal_legit_lz4_block_round_trips_under_the_bound`) in `crates/animus-storage/src/lsm/sstable.rs`; the policy continues to apply to future crashes | c |
 
@@ -154,10 +154,10 @@ date. Waivers are re-reviewed at every release.
 
 ## Summary (2026-11-14)
 
-Met: X-1 to X-11, A-4, B-4, C-1, C-2, C-4, C-5, D-1 to D-5, D-7, D-8, E-1, E-2 (control plane),
+Met: X-1 to X-11, A-4, B-4, C-1 to C-5, D-1 to D-5, D-7, D-8, E-1, E-2 (control plane),
 E-4 to E-7, F-1, F-3, F-5, G-1, G-6, G-8.
 
-Partially met: A-1, B-2, B-3, C-3, D-6, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
+Partially met: A-1, B-2, B-3, D-6, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
 
 Pending-dependency: E-8 (needs B-01 published numbers and C-17 sizing guidance), F-2 (latency
 targets need B-01 numbers; the latency histogram now exists).
