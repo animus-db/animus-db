@@ -253,12 +253,83 @@ for the kernel's ENOSPC, not for every filesystem's timing of it.
   discovery of fullness (a full node that has received no write does not know it)
   is the remaining open edge.
 
+### Clock skew under libfaketime
+
+`chaos_clock_skew` (`cargo test -p animusd --features chaos --test chaos chaos_clock_skew -- --nocapture`;
+nightly, in the main `chaos` job after `apt-get install libfaketime`) preloads
+`libfaketime.so.1` into every node and edits a per-node offset file
+(`FAKETIME_TIMESTAMP_FILE`, `FAKETIME_NO_CACHE=1`), so one node's `CLOCK_REALTIME`
+moves live without touching the host clock. `CLOCK_MONOTONIC` is left alone
+(`FAKETIME_DONT_FAKE_MONOTONIC=1`): that is what a real clock step does, and every
+deadline in the node is monotonic (ADR 0003).
+
+Why it matters is how `ProdEnv` reads time: `wall_now()` reads `SystemTime::now()` on
+every call (DynamoDB TTL, ADR 0051), but `now()`, the HLC's wall component (ADR
+0018), is the calendar time **at process boot** plus monotonic elapsed time. So a
+live step moves `wall_now()` only, and an offset in place at boot skews the HLC
+anchor for the process's whole life. The fixed plan (default 180 s) exercises both,
+under the recorded workload with multi-key transactions on:
+
+1. +1 h on the control leader for 12 s, then back; -1 h on a seeded node for 12 s, then back (live steps).
+2. `kill -9` the control leader and restart it with its clock +10 min (HLC anchored ahead), hold 20 s, step back.
+3. The same on a seeded node at -10 min (HLC anchored behind the cluster's floor).
+4. Restart the control leader at true time (its HLC floor must survive re-anchoring).
+
+Oracles: the usual set over the history (no acked write lost, linearizability,
+`txn-atomicity`, eventual-read prefix), replica convergence, availability after the
+heal, no node exit, no `panicked at`. The run first self-tests the mechanism
+(`faketime_selftest`: `libfaketime` is mapped into every node and `date` under the
+same environment reads +/-1 h as a real step), so an un-skewed run cannot pass as a
+skew test. It skips with a message where `libfaketime.so.1` is not found
+(`ANIMUS_CHAOS_FAKETIME_LIB` overrides the path); `ANIMUS_CHAOS_REQUIRE_FAKETIME=1`
+(set by the workflow) turns the skip into a failure.
+
+Not covered: skewing `CLOCK_MONOTONIC` (tried once and dropped: with it faked,
+`FAKETIME_NO_CACHE` makes every timer poll read the offset file and the nodes cannot
+bring up a table; with a 1 s cache the bring-up works, but a live -1 h step wedges the
+tokio timers, the nodes stop answering and the harness's own clients ran out of file
+descriptors; a monotonic clock stepping back is out of the clock's contract, a forward
+jump, a VM resume, is the realistic one and is untested); a TTL oracle (a forward-skewed leader's reaper deleting items early is
+wall-clock TTL behaving as specified, but nothing here asserts it), MREC's
+cross-cluster LWW stamps (their own corpus, `sim_world_mrec_corpus_*`), and a
+per-process skew between *different* processes' `CLOCK_MONOTONIC` rates (a drift
+rate, as opposed to a step).
+
+### Slow disk on a dm-delay device
+
+`chaos_slow_disk` (`cargo test -p animusd --features chaos --test chaos chaos_slow_disk -- --nocapture`;
+CI job `chaos-slow-disk`, nightly and on demand, not per PR) puts each node's data dir
+on its own ext4 filesystem over a device-mapper `delay` target over a loop device
+(`chaos_support/slowdisk.rs`), so every read, write and the flush behind every fsync
+really takes `ANIMUS_CHAOS_SLOW_MS` (default 250) longer, in the kernel. The delay is
+switched on the live mount (`dmsetup suspend --nolockfs`, `reload`, `resume`) so the
+scenario injects and heals it mid-run with no restart. `ANIMUS_CHAOS_SECS` is the hold
+per phase (default 30).
+
+1. **One node slow.** Slow node 0. Asserts writes through nodes 1 and 2 keep being
+   acknowledged (40 s each) and the slow node stays alive and answers `/admin/health`;
+   then heals it and asserts it acknowledges a write.
+2. **Every node slow.** Asserts goodput is non-zero (some write is acknowledged in the
+   hold), no write is answered with an unnamed `500` (a slow disk must surface as an
+   acknowledgement, a named throttle (ADR 0081's write stall, `400 ThrottlingException`)
+   or a 503, never a hang or a panic), and every node still answers. The outcome
+   histogram and the overload/stall counters are printed.
+3. **Heal.** Asserts every node acknowledges a write within 60 s, median write latency is
+   back within `max(1 s, 20x baseline)`, and no node restarted. Then the usual final
+   reads, oracles, `panicked at` scan and non-vacuity floor.
+
+It needs root or passwordless `sudo -n`, the `dm_delay` kernel module, `dmsetup`,
+`losetup` and `mkfs.ext4`. It **skips with a message** where a delayed device cannot be
+built; `ANIMUS_CHAOS_REQUIRE_DMDELAY=1` (set by the workflow, which runs
+`modprobe dm_delay`) turns the skip into a failure. The 250 ms default and the recovery
+bound are first guesses: the thresholds are unvalidated until a first run on a runner.
+
 ### Faults not implemented, and why
 
 | Fault | Status |
 |---|---|
-| **Clock skew** | Not in the bare harness. A real skew needs `libfaketime` (not assumed present) or Chaos Mesh `TimeChaos`; `deploy/chaos/time-skew.yaml` is the Kubernetes design. The node uses monotonic time for every deadline (ADR 0003), so the interesting surface is `env.wall_now()` (DynamoDB TTL, HLC wall component), not election timing. |
-| **Slow disk** | Not in the bare harness: needs a FUSE/`dm-delay`/cgroup IO throttle (root). `deploy/chaos/io-latency.yaml` is the Kubernetes design. |
+| **Clock skew** | **Implemented as `chaos_clock_skew`**, see "Clock skew under libfaketime" below. The Kubernetes draft `deploy/chaos/time-skew.yaml` stays an unvalidated design. |
+| **Slow disk** | **Implemented as `chaos_slow_disk`**, see "Slow disk on a dm-delay device" below. The Kubernetes draft `deploy/chaos/io-latency.yaml` stays an unvalidated design. |
 | **Disk full** | **Implemented as `chaos_disk_full`** (issue #1221), see "Disk full on real filesystems" below. The Kubernetes draft `deploy/chaos/io-disk-full.yaml` is still a "DO NOT RUN" design. |
 | **Packet loss / reordering** | Loopback TCP cannot lose packets; `deploy/chaos/network-loss.yaml` is the Kubernetes design. |
 | **Power loss (unsynced writes)** | `kill -9` does not discard the page cache. Needs a VM-level power cut or `dm-flakey`. |
@@ -267,8 +338,8 @@ for the kernel's ENOSPC, not for every filesystem's timing of it.
 
 | ID | Status | Why |
 |---|---|---|
-| B-1 | **Not met** | Implemented against real processes: process kill, network partition, delay, SIGSTOP stall, disk full (real tmpfs, needs `CAP_SYS_ADMIN`). Clock skew and slow disk (the other two named by the criterion) are not: see the table above. |
-| B-2 | Partially met | Every scenario records a history and runs the oracles, and Findings 1 to 3 are resolved or reduced to cells (below). The criterion also names scenarios that do not exist (clock skew, slow disk; B-1), so it stays partial until they do. |
+| B-1 | **Implemented, first nightly pending** | Real processes: process kill, network partition, delay, SIGSTOP stall, disk full (real tmpfs), clock skew (`chaos_clock_skew`, libfaketime) and slow disk (`chaos_slow_disk`, dm-delay). All five named by the criterion exist; the two new ones have not yet run in CI. |
+| B-2 | Partially met | Every scenario records a history and runs the oracles, and Findings 1 to 3 are resolved or reduced to cells (below). The clock-skew and slow-disk scenarios (B-1) have no nightly result yet, so it stays partial until they do. |
 | B-3 | Met | Policy in ADR 0074 section 1. Every root cause the runs exposed is a seeded sim cell: Finding 1 is `animus-cp-data` `txn_abort_restore_history::*` (production-default grace, burst longer than the 5 s time grace) and the `animus-test` `txn_serializable` `lsm_compaction_*` cells (aggressive grace); Finding 2 is `sim_cluster_dynamo_intent_blocked`; Findings 3 and F-2 are listed with their findings. |
 | B-4 | Met | `.github/workflows/chaos.yml` (PR smoke + nightly). |
 

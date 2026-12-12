@@ -13,6 +13,11 @@ use std::process::Command;
 
 /// Run `prog args...` with privilege (directly as root, else `sudo -n`).
 fn privileged(prog: &str, args: &[&str]) -> Result<(), String> {
+    privileged_output(prog, args).map(|_| ())
+}
+
+/// [`privileged`], returning the command's trimmed stdout.
+pub fn privileged_output(prog: &str, args: &[&str]) -> Result<String, String> {
     let is_root = Command::new("id")
         .arg("-u")
         .output()
@@ -30,7 +35,7 @@ fn privileged(prog: &str, args: &[&str]) -> Result<(), String> {
         .output()
         .map_err(|e| format!("cannot run `{prog}`: {e}"))?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
         Err(format!(
             "`{prog} {}` failed ({}): {}",
