@@ -15,6 +15,7 @@ mod control_raft;
 mod credentials_catalog;
 mod declined_snapshot_offer;
 mod driver_applied_sm;
+mod dueling_prevote;
 mod failure_detection;
 mod follower_commit_cap;
 mod follower_visibility;

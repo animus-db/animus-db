@@ -348,3 +348,36 @@ help while the round trip exceeds the window of the *next* round as well.
 responder's refusal reasons, ages) stays as a diagnostic.
 
 **2026-10-17 note:** ADR 0080 adds the other half of overload control: this ADR keeps elections alive under CPU starvation; ADR 0080 keeps the data path from queueing without bound (`ProposeResult::Busy`, edge admission, bounded transport queues). The `LoadMonitor` lag feeds both.
+
+**2026-12-12 amendment (issue #1471): the pre-vote dueling tie-break, and `MAX_TERM_CEILING` is empirical.**
+The ProdEnv test `election_backpressure_liveness_g300` once ended a run at `max_term` 11 against its
+`MAX_TERM_CEILING` of 10. Root cause, not load: after a node loss the two survivors of an RF3 group each
+time out and start a pre-vote round for the same prospective term. A pre-candidate holds no vote lease, so each
+grants the other's pre-vote; both win it, both start a real election at the same term, and with two survivors
+of three the vote splits (each has voted for itself). The term climbs by one per duel, and the retry duels again
+with some probability, which is a geometric tail.
+*Duel probability.* Two voters duel when their election timers lapse within one message latency of each other,
+so the probability per attempt is about `latency / election window` (the window is the randomized election
+timeout, including any ADR 0078 stretch). It is not small under load: cell 10's attempt statistics show a loaded
+node dueling roughly 40 percent of the time, which is why a group's term walks 2, 3, 4, ... in the tail.
+*The fix* is a responder-local tie-break in `RaftCore::handle_pre_vote` (`animus-control`): a `PreCandidate` in
+the first live round of its attempt (`round_first`, not a restarted round, no `campaign_hold`, deadline not
+lapsed) refuses a pre-vote from a higher-id candidate for the same prospective term (`current_term + 1`) unless
+that candidate's log is strictly more up to date (counter `CampaignStats.pv_refused_tie_break`). The lower id
+then wins the pre-vote and starts its election; the higher id's real vote request arrives at a follower or
+pre-candidate that grants it. *Liveness:* a restarted round, a lapsed or deferred round and a strictly better
+log all still grant, so the tie-break delays the higher id by at most one round, never forever, and never blocks
+a candidate that the up-to-date rule needs. *Safety and compatibility:* it only withholds a pre-vote (a pre-vote
+moves no term and no vote), adds no message, field or persisted state, and is classified L (node-local) under
+ADR 0073; an older binary that still grants interoperates and keeps the old duel probability. Tests:
+`animus-control` `tests/it/dueling_prevote.rs` (hand-driven `RaftCore` exchanges: two first rounds grant only the lower id, a
+restarted and a lapsed round grant again, a strictly better log is granted).
+*Corpus consequences.* The tie-break changes the interleaving of every election, so cell 12's two digests were
+re-pinned (idle: all 30 groups led at term 1; loaded 0.9: all led, 26 at term 1 and 4 at term 2), control (c)
+moved to a seed that still reproduces its deadlock (salt 6 of `name_seed`, the only one of salts 0 to 7 that
+leaves groups leaderless), and control (f)'s maximum-based clause (`since_restart_s`, the slowest single group)
+was replaced by a margin on `leaderless_gs` (shuffled at least 1.2x ascending; measured 1.29 to 1.37x over 8
+salts) because the tie-break shortened the slowest shuffled re-election.
+*`MAX_TERM_CEILING`.* The ceiling of 10 is empirical, a loose bound on a tail the rig cannot prove, not a
+derived constant. After the tie-break 22 runs (12 unloaded, 10 pinned to two cores with four busy loops)
+ended at `max_term` 1 to 3. The ceiling is unchanged and still catches the livelock it exists for.

@@ -95,7 +95,12 @@ fn leader_index(nodes: &[RaftNode<SimEnv>]) -> Option<usize> {
 /// `docs/lessons/` for the general "a seed this narrowly tuned is
 /// re-derived, not treated as broken, when unrelated scheduling changes"
 /// lesson.
-const SEED: u64 = 0x16CD;
+///
+/// **Re-picked for issue #1471**: the pre-vote tie-break (a lower id's live
+/// first round refuses a higher id's pre-vote) makes the lower id win a
+/// concurrent two-follower election, which flipped the old seed's winner. The
+/// same exhaustive scan (0..3000, first match) gives `0x84`.
+const SEED: u64 = 0x84;
 
 #[test]
 fn third_voter_wins_the_election_a_transfer_armed_a_different_target_for() {
