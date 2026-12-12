@@ -47,12 +47,15 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use animus_control::NodeStatus;
-use animus_env::nid;
+use animus_env::{Clock, nid};
 use animus_tablet::TabletId;
 use serde_json::Value;
 
 use super::sim_cluster::SimCluster;
 use crate::config::NodeRole;
+use crate::{
+    TXN_RESOLVER_INTERVAL, TxnResolverState, txn_resolver_decided_pass, txn_resolver_pending_pass,
+};
 
 const NODES: u64 = 6;
 const TABLES: [&str; 5] = ["tr0", "tr1", "tr2", "tr3", "tr4"];
@@ -264,10 +267,36 @@ struct History {
     survivor_had: BTreeSet<String>,
 }
 
+/// `SimCluster` does not run `animusd`'s background transaction resolver, so a
+/// test that leaves an in-doubt record behind must drive the production passes
+/// itself (the recovered survivor can hold a `Pending` anchor record whose
+/// decision sat in the lost tail; only the resolver ever pushes it, and until
+/// then a read of the key it covers waits). A restart drops a node's tasks, so
+/// this is re-called after one.
+fn spawn_resolvers(c: &SimCluster, nodes: impl IntoIterator<Item = u64>) {
+    for node in nodes {
+        let _decided = c.spawn_detached(node, |ctx| async move {
+            let mut state = TxnResolverState::default();
+            loop {
+                ctx.env.sleep(TXN_RESOLVER_INTERVAL).await;
+                txn_resolver_decided_pass(&ctx, &mut state).await;
+            }
+        });
+        let _pending = c.spawn_detached(node, |ctx| async move {
+            let mut state = TxnResolverState::default();
+            loop {
+                ctx.env.sleep(TXN_RESOLVER_INTERVAL).await;
+                txn_resolver_pending_pass(&ctx, &mut state).await;
+            }
+        });
+    }
+}
+
 fn setup(seed: u64, hint: &str) -> Setup {
     let mut c = SimCluster::new_with_lsm_engines(seed, &[NodeRole::Both; NODES as usize], 3, None);
     let _ = c.control_leader_index();
     c.run_for(Duration::from_secs(10));
+    spawn_resolvers(&c, 0..NODES);
     for t in TABLES {
         let body = format!(
             r#"{{"TableName":"{t}","KeySchema":[{{"AttributeName":"pk","KeyType":"HASH"}}],"AttributeDefinitions":[{{"AttributeName":"pk","AttributeType":"S"}}]}}"#
@@ -645,6 +674,7 @@ fn run_cell(cell: &Cell, seed: u64) -> Outcome {
     if cell.stale_returns {
         // A doomed replica comes back with its old WAL and engine.
         s.c.restart(doomed[0]);
+        spawn_resolvers(&s.c, [doomed[0]]);
         poll(&mut s.c, Duration::from_secs(180), |c| {
             if c.hosted_tablets(doomed[0]).contains(&tablet) {
                 Err("the stale replica still hosts the tablet".to_string())
