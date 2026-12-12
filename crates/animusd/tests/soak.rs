@@ -16,6 +16,15 @@
 //! `ANIMUS_SOAK_LOG` (the nodes' log filter, `RUST_LOG` syntax; default the
 //! node's own `info`), `ANIMUS_SOAK_DIR`, `ANIMUS_SOAK_OUT`.
 //!
+//! # Backends
+//!
+//! The cluster is a [`soak_support::Backend`]: `ANIMUS_SOAK_BACKEND=bare` (the
+//! default: real `animusd` processes on loopback) or `kind` (an operator-managed
+//! `AnimusCluster` on `kind`, set up by `scripts/soak-kind.sh`; knobs
+//! `ANIMUS_SOAK_NAMESPACE`, `_CLUSTER`, `_LOCAL_PORT`, `_REMOTE_BASE_PORT`,
+//! `_KUBECTL`, and `ANIMUS_SOAK_ROLL_EVERY`, a rolling restart every N epochs).
+//! The epoch loop, the oracles and the trend detector are the same for both.
+//!
 //! # Why memory is bounded for a multi-day run
 //!
 //! The history is cut into **epochs**. Each epoch uses a fresh key range
@@ -35,10 +44,11 @@
     reason = "shared with chaos.rs; the soak uses only part of it"
 )]
 mod chaos_support;
+mod soak_support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,10 +57,10 @@ use std::time::Duration;
 
 use animus_test::soak::{TrendConfig, Verdict, evaluate, parse_duration};
 use chaos_support::client::{dynamo_call, http_get};
-use chaos_support::cluster::ChaosCluster;
 use chaos_support::rng::name_seed;
 use chaos_support::workload::{self, CLIENTS, KEYS, Shared, pk};
 use serde_json::{Value, json};
+use soak_support::Backend;
 use tokio::time::Instant;
 
 fn env_str(name: &str) -> Option<String> {
@@ -88,64 +98,14 @@ const SERIES: [(&str, f64, f64); 9] = [
     ("spawned_task_handles_tracked", 0.5, 128.0),
 ];
 
-fn proc_kb(pid: u32, field: &str) -> Option<u64> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    s.lines().find_map(|l| l.strip_prefix(field)).and_then(|r| {
-        r.trim_start_matches(':')
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
-    })
-}
-
-/// `(total bytes, WAL-file bytes, SSTable file count)` under a data dir. The
-/// LSM names its files `.../wal-NNNNNN` and `.../sst-NNNNNN`; the control
-/// plane / shared WAL files carry `wal` in their names too.
-fn walk(dir: &Path, acc: &mut (u64, u64, u64)) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let Ok(md) = e.metadata() else { continue };
-        if md.is_dir() {
-            walk(&e.path(), acc);
-        } else {
-            let name = e.file_name().to_string_lossy().into_owned();
-            acc.0 += md.len();
-            if name.contains("wal") {
-                acc.1 += md.len();
-            }
-            if name.contains("sst-") {
-                acc.2 += 1;
-            }
-        }
-    }
-}
-
 /// All samples: `series[node][name] -> Vec<(secs, value)>`.
 type Series = Vec<BTreeMap<&'static str, Vec<(f64, f64)>>>;
 
-async fn sample(cluster: &ChaosCluster, t: f64, series: &mut Series, csv: &mut std::fs::File) {
+async fn sample(backend: &Backend, t: f64, series: &mut Series, csv: &mut std::fs::File) {
     for (i, node_series) in series.iter_mut().enumerate() {
-        let Some(pid) = cluster.pid(i) else { continue };
-        let mut row: Vec<(&'static str, f64)> = Vec::new();
-        if let Some(kb) = proc_kb(pid, "VmRSS") {
-            row.push(("rss_bytes", kb as f64 * 1024.0));
-        }
-        if let Some(th) = proc_kb(pid, "Threads") {
-            row.push(("threads", th as f64));
-        }
-        if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
-            row.push(("fds", rd.count() as f64));
-        }
-        let mut acc = (0, 0, 0);
-        walk(&cluster.data_dir(i), &mut acc);
-        row.push(("data_bytes", acc.0 as f64));
-        row.push(("wal_bytes", acc.1 as f64));
-        row.push(("sst_files", acc.2 as f64));
+        let mut row: Vec<(&'static str, f64)> = backend.sample_process(i).await;
         if let Ok((200, body)) = http_get(
-            cluster.admin_addr(i),
+            backend.admin_addr(i),
             "/admin/metrics",
             Duration::from_secs(5),
         )
@@ -169,26 +129,6 @@ async fn sample(cluster: &ChaosCluster, t: f64, series: &mut Series, csv: &mut s
             node_series.entry(name).or_default().push((t, v));
         }
     }
-}
-
-/// Bytes appended to `path` since `*off`, as lines containing `panicked at`.
-fn new_panics(path: &Path, off: &mut u64) -> Vec<String> {
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len < *off || f.seek(SeekFrom::Start(*off)).is_err() {
-        *off = 0;
-        let _ = f.seek(SeekFrom::Start(0));
-    }
-    let mut buf = Vec::new();
-    let _ = f.read_to_end(&mut buf);
-    *off += buf.len() as u64;
-    String::from_utf8_lossy(&buf)
-        .lines()
-        .filter(|l| l.contains("panicked at"))
-        .map(str::to_string)
-        .collect()
 }
 
 async fn delete_keys(nodes: &[SocketAddr], base: u64) -> usize {
@@ -301,7 +241,7 @@ fn tablet_in(err: &str) -> Option<u64> {
 /// says, its tablet. Best effort: an endpoint that does not answer is written
 /// as its error.
 async fn capture_diagnostics(
-    cluster: &ChaosCluster,
+    cluster: &Backend,
     n: usize,
     out_dir: &Path,
     failed: &BTreeMap<u64, String>,
@@ -342,6 +282,16 @@ async fn soak() -> Vec<String> {
     let warmup = env_dur("ANIMUS_SOAK_WARMUP")
         .unwrap_or_else(|| (duration / 4).min(Duration::from_secs(6 * 3600)));
     let restart_every = env_u64("ANIMUS_SOAK_RESTART_EVERY").unwrap_or(0);
+    let roll_every = env_u64("ANIMUS_SOAK_ROLL_EVERY").unwrap_or(0);
+    let backend_kind = env_str("ANIMUS_SOAK_BACKEND").unwrap_or_else(|| "bare".to_owned());
+    assert!(
+        matches!(backend_kind.as_str(), "bare" | "kind"),
+        "ANIMUS_SOAK_BACKEND must be `bare` or `kind`, got {backend_kind:?}"
+    );
+    assert!(
+        roll_every == 0 || backend_kind == "kind",
+        "ANIMUS_SOAK_ROLL_EVERY needs ANIMUS_SOAK_BACKEND=kind"
+    );
     let pace = env_str("ANIMUS_SOAK_PACE_MS")
         .and_then(|v| {
             let (a, b) = v.split_once(',')?;
@@ -355,10 +305,6 @@ async fn soak() -> Vec<String> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&base).expect("soak base dir");
-    let scratch = tempfile::Builder::new()
-        .prefix("animus-soak-")
-        .tempdir_in(&base)
-        .expect("soak scratch dir");
     let out_dir = env_str("ANIMUS_SOAK_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| base.join("animus-soak-out"))
@@ -368,14 +314,16 @@ async fn soak() -> Vec<String> {
     let _ = writeln!(csv, "secs,node,series,value");
     eprintln!(
         "soak: seed={seed} duration={duration:?} nodes={n} tablets={tablets} epoch={epoch_len:?} \
-         sample={sample_every:?} warmup={warmup:?} restart_every={restart_every} pace={pace:?} log={:?} out={}",
+         sample={sample_every:?} warmup={warmup:?} backend={backend_kind} restart_every={restart_every} roll_every={roll_every} pace={pace:?} log={:?} out={}",
         env_str("ANIMUS_SOAK_LOG"),
         out_dir.display()
     );
 
-    let mut cluster = ChaosCluster::prepare(n, scratch.path(), seed).await;
-    cluster.set_log_filter(env_str("ANIMUS_SOAK_LOG"));
-    cluster.start_all();
+    let mut cluster = if backend_kind == "kind" {
+        Backend::kind(n).await
+    } else {
+        Backend::bare(n, &base, seed, env_str("ANIMUS_SOAK_LOG")).await
+    };
     let nodes: Vec<SocketAddr> = (0..n).map(|i| cluster.dynamo_addr(i)).collect();
     let mut violations: Vec<String> = Vec::new();
     let mut events: Vec<String> = Vec::new();
@@ -398,7 +346,6 @@ async fn soak() -> Vec<String> {
     }
 
     let mut series: Series = (0..n).map(|_| BTreeMap::new()).collect();
-    let mut log_off = vec![0u64; n];
     let t_start = Instant::now();
     let secs = |t: Instant| t.duration_since(t_start).as_secs_f64();
     sample(&cluster, 0.0, &mut series, &mut csv).await;
@@ -429,7 +376,7 @@ async fn soak() -> Vec<String> {
         while e0.elapsed() < this_len {
             tokio::time::sleep(sample_every.min(this_len - e0.elapsed())).await;
             sample(&cluster, secs(Instant::now()), &mut series, &mut csv).await;
-            for (i, status) in cluster.unexpected_exits() {
+            for (i, status) in cluster.unexpected_exits().await {
                 violations.push(format!("[node-exit] n{i} exited on its own: {status}"));
             }
             if !violations.is_empty() {
@@ -500,8 +447,8 @@ async fn soak() -> Vec<String> {
                 violations.push(format!("epoch {epoch}: [cold-data] epoch {e} changed since it was verified (first differing key {k})"));
             }
         }
-        for (i, off) in log_off.iter_mut().enumerate() {
-            for p in new_panics(&cluster.log_path(i), off) {
+        for i in 0..n {
+            for p in cluster.new_panics(i).await {
                 violations.push(format!("[node-panic] n{i}: {p}"));
             }
         }
@@ -530,19 +477,39 @@ async fn soak() -> Vec<String> {
         prev = Some((epoch, fin_a));
         if restart_every > 0 && (epoch + 1).is_multiple_of(restart_every) {
             let victim = ((epoch + 1) / restart_every) as usize % n;
-            cluster.kill9(victim);
-            cluster.start(victim);
-            events.push(format!("epoch {epoch}: kill -9 + restart n{victim}"));
-            log_off[victim] = std::fs::metadata(cluster.log_path(victim)).map_or(0, |m| m.len());
-            match workload::probe_available(nodes[victim], 5000 + epoch, recovery).await {
-                Ok(d) => eprintln!("soak: n{victim} restarted, serving after {d:?}"),
-                Err(e) => violations.push(format!("[availability] {e}")),
+            match cluster.restart(victim, epoch).await {
+                Ok(ev) => {
+                    eprintln!("soak: {ev}");
+                    events.push(ev);
+                    match workload::probe_available(nodes[victim], 5000 + epoch, recovery).await {
+                        Ok(d) => eprintln!("soak: n{victim} restarted, serving after {d:?}"),
+                        Err(e) => violations.push(format!("[availability] {e}")),
+                    }
+                }
+                Err(e) => violations.push(e),
+            }
+        }
+        if violations.is_empty() && roll_every > 0 && (epoch + 1).is_multiple_of(roll_every) {
+            match cluster.rolling_restart(epoch).await {
+                Ok(ev) => {
+                    eprintln!("soak: {ev}");
+                    events.push(ev);
+                    for (i, a) in nodes.iter().enumerate() {
+                        if let Err(e) =
+                            workload::probe_available(*a, 6000 + epoch * 16 + i as u64, recovery)
+                                .await
+                        {
+                            violations.push(format!("[availability] after the roll: {e}"));
+                        }
+                    }
+                }
+                Err(e) => violations.push(e),
             }
         }
         epoch += 1;
     }
     sample(&cluster, secs(Instant::now()), &mut series, &mut csv).await;
-    for (i, status) in cluster.unexpected_exits() {
+    for (i, status) in cluster.unexpected_exits().await {
         violations.push(format!("[node-exit] n{i} exited on its own: {status}"));
     }
 
@@ -583,14 +550,13 @@ async fn soak() -> Vec<String> {
     let _ = std::fs::write(out_dir.join("events.txt"), events.join("\n"));
     if !violations.is_empty() {
         let _ = std::fs::write(out_dir.join("violations.txt"), violations.join("\n"));
-        for i in 0..n {
-            let _ = std::fs::copy(cluster.log_path(i), out_dir.join(format!("n{i}.log")));
-        }
+        cluster.save_logs(&out_dir).await;
         for v in violations.iter().take(20) {
             eprintln!("soak: VIOLATION {v}");
         }
         eprintln!("soak: FAILED; artifacts under {}", out_dir.display());
     }
+    cluster.shutdown();
     drop(cluster);
     violations
 }

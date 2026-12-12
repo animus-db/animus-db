@@ -118,6 +118,10 @@ enum WalOp {
     Append(Vec<u8>),
     /// Atomically replace the whole file with this image (a compaction).
     Compact(Vec<u8>),
+    /// Copy the file's current bytes to this destination file (a consistent
+    /// point: queued like any other op, so it never overlaps a physical
+    /// append). ADR 0077 phase 2: the pre-recovery backup.
+    Copy(String),
 }
 
 /// A cloneable error handle: `io::Error` isn't `Clone`, but one failed
@@ -301,6 +305,14 @@ impl<C: Clone, S: Clone> SharedWal<C, S> {
         self.submit(env, file, WalOp::Compact(image)).await
     }
 
+    /// Copy the shared file's current contents to `dest` at a consistent
+    /// point: the copy is queued behind every earlier append and runs alone,
+    /// so no physical write is half-done while it reads (ADR 0077 phase 2,
+    /// the pre-force-new-configuration backup).
+    pub async fn copy_file<E: Env>(&self, env: &E, file: &str, dest: &str) -> io::Result<()> {
+        self.submit(env, file, WalOp::Copy(dest.to_string())).await
+    }
+
     async fn submit<E: Env>(&self, env: &E, file: &str, op: WalOp) -> io::Result<()> {
         let (tx, rx) = oneshot::channel();
         let become_leader = {
@@ -398,7 +410,7 @@ impl<C: Clone, S: Clone> SharedWal<C, S> {
                         return;
                     }
                     Some(Pending {
-                        op: WalOp::Compact(_),
+                        op: WalOp::Compact(_) | WalOp::Copy(_),
                         ..
                     }) => vec![state.queue.pop_front().expect("front just matched")],
                     Some(Pending {
@@ -455,6 +467,16 @@ impl<C: Clone, S: Clone> SharedWal<C, S> {
         batch: &[Pending<C, S>],
     ) -> Result<(), SharedWalError> {
         match &batch[0].op {
+            WalOp::Copy(dest) => {
+                let bytes = match env.read(file).await {
+                    Ok(b) => b,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => return Err(SharedWalError::from(e)),
+                };
+                env.replace(dest, &bytes)
+                    .await
+                    .map_err(SharedWalError::from)
+            }
             WalOp::Compact(image) => {
                 debug_assert_eq!(
                     batch.len(),

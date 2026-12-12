@@ -1,6 +1,6 @@
 # ADR 0077 — Force-new-configuration recovery after permanent loss of a voter majority
 
-- **Status:** Accepted (2026-10-10) — phase 1 (control plane) implemented; phase 2 (tablet groups) design accepted 2026-10-30 (amendment), not built
+- **Status:** Accepted (2026-10-10) — phase 1 (control plane) implemented; phase 2 (tablet groups) design accepted 2026-10-30 (amendment) and **built** (2026-12-09 as-built amendment, issue #1273)
 - **Date:** 2026-10-10
 - **Origin:** issue #1178 and `docs/production-readiness.md` E-2 ("whether an unsafe-recovery tool is needed"). `docs/runbook/control-plane-quorum-loss.md` said there was none and the only answer to losing two of three control voters was to rebuild.
 - **Amends:** none. **Depends on:** ADR 0003 (determinism), ADR 0009 (control-plane Raft, the 2026-09-15 wiped-voter / cluster-check amendments), ADR 0037 (runtime membership change), ADR 0038 (`Metadata` apply task and its system-keyspace mirror), ADR 0059 (backup catalog lives in `Metadata`), ADR 0073 (upgrade compatibility).
@@ -57,7 +57,7 @@ A tablet group that lost its majority can use the same `plan`/`apply` on a repli
 
 ## Amendment (2026-10-30): phase 2 design, recovering a tablet group that lost its majority (issue #1273)
 
-**Status:** design accepted by the maintainer, **not built**. This replaces the sketch in section 7. Implementation follows in three PRs (below). The recovery stays a data-loss operation and keeps the `DataLossAcknowledged` token and the explicit acknowledgement flag of section 1.
+**Status:** design accepted by the maintainer; built as described by the as-built amendment at the end of this ADR. This replaces the sketch in section 7. Implementation follows in three PRs (below). The recovery stays a data-loss operation and keeps the `DataLossAcknowledged` token and the explicit acknowledgement flag of section 1.
 
 Facts checked against the code while writing this (so the design does not rest on prose that lags):
 
@@ -142,3 +142,104 @@ A `SimCluster` (`animusd`) cell over `LsmEngine`, seeded and replayable with `AN
 6. Cells: lagging survivor, uncommitted tail kept, interrupted apply (re-run), the coordinator tablet is the recovered one, and a stale replica returning un-wiped (fenced).
 
 The proof of sections 9 and 12 is these cells; until they exist the amendment is a design, not a claim.
+
+## Amendment (2026-12-09): phase 2 as built (issue #1273)
+
+One branch, one PR (root `CLAUDE.md` Session operating mode item 3), not the
+three-PR plan of section 14. What was built, and where it differs from the
+design above. Nothing here weakens the data-loss acknowledgement.
+
+**Built.**
+
+- `animus_control::recover` gains `WalTarget` (a plain file, or one tablet's
+  records in the shared `SWL1` WAL reached through the live `SharedWal` handle)
+  and `plan_target` / `apply_target`; `plan` / `apply` are unchanged wrappers.
+  Section 11's "sink trait" is an enum, since both implementations live in one
+  crate and are never boxed. `SharedWal::copy_file` is the whole-file backup of
+  section 10, queued behind earlier appends so it is a consistent point.
+- `animus_cp_data::host::Reconciler::force_new_configuration` is the host side
+  (sections 8-9): it plans, and with the acknowledgement stops only the target
+  group (unregister, `shutdown`, wait for `is_stopped` up to
+  `RECLAIM_STOP_TIMEOUT`, close the stream; never an erase), rewrites the WAL,
+  and clears the claim so the next tick re-hosts it. A timed-out stop parks the
+  group in `stopping` with `keep_files`, so a later sweep clears the claim and
+  never erases.
+- The route is `POST /admin/tablet/force-new-config {tablet,
+  acknowledge_data_loss?, expect_last_log_index?}` on the **survivor's** admin
+  port (CLI: `animus admin tablet-force-new-config`). Without the
+  acknowledgement it is a read-only plan. It reaches the reconciler through a
+  per-node mailbox (`ClusterEdgeState::install_tablet_recovery`), drained by the
+  reconciler loop itself (production and `SimCluster`).
+- After the WAL step the handler commits `CasTabletReplicas { tablet,
+  expected_epoch, [survivor] }`, re-reading the epoch on each attempt for up to
+  15 s, then reports `control_plane_committed`. `202` means the WAL was
+  rewritten but the CAS did not commit; re-sending is safe.
+
+**Differences from the design.**
+
+1. **No recovering mark.** The mailbox is drained by the same task that runs
+   `tick`, so a recovery cannot interleave with a tick and nothing suppresses
+   `Host` explicitly. Open question (d) is closed: the procedure is idempotent
+   at every crash point (the original WAL, or the finished rewrite), so no mark
+   needs to survive a restart.
+2. **The live-majority guard reads the group's voters, not `Metadata`.** The
+   acknowledged run is refused when a majority of the voters recorded in the
+   survivor's own WAL is not marked `Down`. Reading `Metadata`'s replica list
+   was tried first and is wrong: the control plane's repair pass swaps dead
+   replicas for live ones in `Metadata` while the Raft group still names the
+   dead voters and cannot commit.
+3. **`expect_last_log_index` (new).** The acknowledged run refuses unless the
+   survivor's log still ends at the index of the plan the operator reviewed
+   (checked again after the group is stopped). A quorum-less group that still
+   believes it leads keeps appending client writes it can never commit, so
+   expect to re-plan; those writes are kept as if committed, like any other
+   uncommitted tail entry.
+4. **`CasTabletReplicas` became relayable** (`animus_node::wire::
+   is_relayable_command`). The survivor is rarely the control leader and the
+   command was proposed only off the leader's own handle, so step 2 could not
+   commit from the survivor's node. The alternative, a second leader-local admin
+   route for the CAS, would be a generic "set replicas" operator surface with no
+   evidence the WAL step happened. Relaying is safe because the epoch CAS is the
+   safety check and the relay is accepted only on the mutually authenticated
+   intra port, like the other catalog commands. **Mixed-version note:** a
+   leader that predates the arm refuses the relay by name; the route then
+   answers `202` and re-sending after the roll finishes commits it. Nothing
+   wedges, so this is no `Gate` (ADR 0073 class L: no new variant, field or
+   format; only an allowlist row).
+5. **Transactions (section 12), reduced.** The tool reports the transactions
+   with an undecided record or intent on the survivor when its group was stopped
+   (`in_doubt_txns`) and leaves their resolution to the existing resolver loops
+   and on-demand intent resolution, which already ask the coordinator and abort
+   an absent record. It does **not** list "every id whose status it resolved",
+   and it **cannot** enumerate the partial transactions the lost tail causes
+   (a transaction acked with its record or intent on the recovered tablet's
+   lost tail looks absent from the survivor; the evidence is on the healthy
+   tablets, and no scan of every healthy coordinator was built). The corpus
+   proves the stated bound instead: every transaction is atomic except those
+   acked inside the lost tail, and those are partial on the recovered tablet
+   only. The runbook says to quiesce multi-item transactions first.
+6. **Shared WAL in the cluster corpus.** `SimCluster` does not enable the
+   shared WAL, so the corpus runs the per-group WAL layout through the real
+   route; the shared layout is proven below the route by `animus-control`
+   `force_new_configuration_shared` (only the target's records change, the
+   cache and a re-`open` agree, the backup is the whole file, idempotent,
+   refusals).
+7. **Open (a) (second flag when the coordinator is the recovered tablet)**
+   stays open and unneeded by the bound in item 5.
+
+**Proof.** `animusd` `sim_cluster_tablet_recovery` (knob
+`ANIMUS_TABLET_RECOVERY_SEEDS`, `ANIMUS_SEED` replays, `ANIMUS_TABLET_RECOVERY_CELL`
+narrows): six `LsmEngine` nodes, RF 3, a survivor chosen by seed, the other two
+replicas crashed for good. Cells: `caught_up` (also crashes the survivor after
+the re-grow, proving the new replicas hold the data), `lagging_survivor` (the
+pair keeps acking while the survivor is cut off; exactly the writes it never
+received are lost, none it had; transactions atomic except inside the lost
+tail), `stale_replica_returns` (a doomed replica restarts un-wiped and neither
+disturbs the group nor keeps its replica), `rerun_is_idempotent`. In every cell:
+the premise (the tablet is unavailable) is asserted, an unacknowledged request
+changes nothing and restores nothing, a stale `expect_last_log_index` is
+refused, the healthy sibling table serves before, during and after, and the
+group re-grows to RF 3 on live nodes. Controls (each asserts the oracle or the
+refusal): `control_a_healthy_group_is_refused`,
+`control_cas_before_the_wal_rewrite_wedges_the_group` (the section 9 order),
+`control_strict_oracle_detects_the_lost_tail`.
