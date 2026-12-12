@@ -137,8 +137,8 @@ Deployed under the Kubernetes operator, scale the `StatefulSet` to zero (or
 otherwise stop the pods), run the tool in a debug pod mounting the survivor's
 volume, and delete the other control voters' PVCs before scaling back up.
 
-The data-plane equivalent for a tablet group that lost its majority is not built
-(ADR 0077 phase 2); restore from backup/PITR.
+The data-plane equivalent for a tablet group that lost its majority is online and
+per group: [tablet-quorum-loss.md](tablet-quorum-loss.md) (ADR 0077 phase 2).
 
 If **no** control voter's directory survives, there is nothing to recover from:
 rebuild a new cluster and load data from your exports with `ImportTable`

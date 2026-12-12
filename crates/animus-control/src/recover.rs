@@ -46,12 +46,17 @@
 //! more stale voters that cannot reach it can still elect each other in the
 //! old configuration, which is why the runbook says to wipe them first.
 //!
-//! The functions are generic over `RaftCore<C, S>` so the per-tablet
-//! data-plane groups (ADR 0077 phase 2) can reuse them, but only the
-//! control plane's WAL file ([`CONTROL_WAL_FILE`]) is wired today.
+//! The functions are generic over `RaftCore<C, S>` and over the **WAL they
+//! address** ([`WalTarget`], ADR 0077 phase 2): a plain untagged file (the
+//! control plane's [`CONTROL_WAL_FILE`], or one tablet's own per-group
+//! WAL), or one tablet's records inside a node's multiplexed `SWL1` shared
+//! WAL, written through the live [`SharedWal`] handle so its per-tablet tail
+//! cache never diverges from the file. [`plan`]/[`apply`] are the plain-file
+//! form; [`plan_target`]/[`apply_target`] take any target.
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::Arc;
 
 use animus_env::{Env, NodeId};
 use serde::Serialize;
@@ -60,6 +65,8 @@ use serde::de::DeserializeOwned;
 use crate::format::FormatError;
 use crate::persist::{PersistedState, WalRecord, WalRecoverError};
 use crate::raft::{LogEntry, RaftCore, StateMachine};
+use crate::shared_wal::SharedWal;
+use animus_tablet::TabletId;
 
 /// The control plane's Raft WAL file in a node's internal-env directory.
 pub const CONTROL_WAL_FILE: &str = "raft.wal";
@@ -187,6 +194,91 @@ pub struct ForceNewConfigOutcome {
     pub backup_file: Option<String>,
 }
 
+/// Which WAL a recovery addresses (ADR 0077 phase 2, "WAL sink").
+pub enum WalTarget<'a, C, S> {
+    /// A whole untagged file: the control plane's WAL or one tablet's own
+    /// per-group WAL. The caller guarantees no process has it open.
+    File(&'a str),
+    /// One tablet's records inside the node's shared WAL `file`, reached
+    /// through the node's live handle (the only safe writer: it caches every
+    /// tablet's tail). The target group must be stopped by the caller so its
+    /// driver is not appending concurrently.
+    Shared {
+        wal: &'a Arc<SharedWal<C, S>>,
+        file: &'a str,
+        tablet: TabletId,
+    },
+}
+
+impl<C, S> WalTarget<'_, C, S>
+where
+    C: Clone + std::fmt::Debug + Serialize + DeserializeOwned,
+    S: StateMachine<C> + Serialize + DeserializeOwned,
+{
+    fn file(&self) -> &str {
+        match self {
+            Self::File(f) => f,
+            Self::Shared { file, .. } => file,
+        }
+    }
+
+    /// Read-only: the group's replayed state, no tail repair on disk.
+    async fn read_only<E: Env>(&self, env: &E) -> Result<PersistedState<C, S>, ForceConfigError> {
+        match self {
+            Self::File(file) => {
+                let bytes = read_wal(env, file).await?;
+                let (records, _valid_len) = PersistedState::<C, S>::decode_with_extent(&bytes)
+                    .map_err(|e: FormatError| ForceConfigError::Wal(WalRecoverError::Format(e)))?;
+                Ok(PersistedState::replay(records))
+            }
+            Self::Shared { wal, tablet, .. } => Ok(wal.recovered_state(*tablet).await),
+        }
+    }
+
+    /// The group's state the way a node would recover it (a plain file has a
+    /// torn tail cut back; a shared file was repaired when it was opened).
+    async fn recovered<E: Env>(&self, env: &E) -> Result<PersistedState<C, S>, ForceConfigError> {
+        match self {
+            Self::File(file) => {
+                let records = PersistedState::<C, S>::recover(env, file)
+                    .await
+                    .map_err(ForceConfigError::Wal)?;
+                Ok(PersistedState::replay(records))
+            }
+            Self::Shared { wal, tablet, .. } => Ok(wal.recovered_state(*tablet).await),
+        }
+    }
+
+    /// Copy the **whole** WAL file to `dest` (for a shared file this is every
+    /// tablet's records, not an extract: ADR 0077 section 10).
+    async fn backup<E: Env>(&self, env: &E, dest: &str) -> io::Result<()> {
+        match self {
+            Self::File(file) => {
+                let original = read_wal(env, file).await?;
+                env.replace(dest, &original).await
+            }
+            Self::Shared { wal, file, .. } => wal.copy_file(env, file, dest).await,
+        }
+    }
+
+    /// Append `records` durably (one fsync) to the group's WAL.
+    async fn append<E: Env>(&self, env: &E, records: &[WalRecord<C, S>]) -> io::Result<()> {
+        match self {
+            Self::File(file) => {
+                let mut bytes = Vec::new();
+                for r in records {
+                    bytes.extend(PersistedState::<C, S>::encode_record(r));
+                }
+                env.append(file, &bytes).await?;
+                env.sync(file).await
+            }
+            Self::Shared {
+                wal, file, tablet, ..
+            } => wal.append_tagged(env, file, *tablet, records).await,
+        }
+    }
+}
+
 async fn read_wal<E: Env>(env: &E, file: &str) -> io::Result<Vec<u8>> {
     match env.read(file).await {
         Ok(bytes) => Ok(bytes),
@@ -268,14 +360,26 @@ where
     C: Clone + std::fmt::Debug + Serialize + DeserializeOwned,
     S: StateMachine<C> + Serialize + DeserializeOwned,
 {
-    let bytes = read_wal(env, file).await?;
-    let (records, _valid_len) = PersistedState::<C, S>::decode_with_extent(&bytes)
-        .map_err(|e: FormatError| ForceConfigError::Wal(WalRecoverError::Format(e)))?;
-    plan_from_state(
-        &env.node_id(),
-        initial_voters,
-        PersistedState::replay(records),
-    )
+    plan_target::<E, C, S>(env, &WalTarget::File(file), initial_voters).await
+}
+
+/// [`plan`] over any [`WalTarget`] (a tablet's records in the shared WAL
+/// included). Read-only.
+///
+/// # Errors
+/// [`ForceConfigError`].
+pub async fn plan_target<E, C, S>(
+    env: &E,
+    target: &WalTarget<'_, C, S>,
+    initial_voters: &[NodeId],
+) -> Result<ForceNewConfigPlan, ForceConfigError>
+where
+    E: Env,
+    C: Clone + std::fmt::Debug + Serialize + DeserializeOwned,
+    S: StateMachine<C> + Serialize + DeserializeOwned,
+{
+    let state = target.read_only(env).await?;
+    plan_from_state(&env.node_id(), initial_voters, state)
 }
 
 /// Rewrite the survivor's WAL at `file` so it is the group's only voter.
@@ -298,6 +402,27 @@ pub async fn apply<E, C, S>(
     file: &str,
     initial_voters: &[NodeId],
     expected: &ForceNewConfigPlan,
+    ack: DataLossAcknowledged,
+) -> Result<ForceNewConfigOutcome, ForceConfigError>
+where
+    E: Env,
+    C: Clone + std::fmt::Debug + Serialize + DeserializeOwned,
+    S: StateMachine<C> + Serialize + DeserializeOwned,
+{
+    apply_target::<E, C, S>(env, &WalTarget::File(file), initial_voters, expected, ack).await
+}
+
+/// [`apply`] over any [`WalTarget`]. For a shared WAL the caller must have
+/// stopped the tablet's group first; the backup is the whole shared file and
+/// the two records go in through the live handle's `append_tagged`.
+///
+/// # Errors
+/// [`ForceConfigError`].
+pub async fn apply_target<E, C, S>(
+    env: &E,
+    target: &WalTarget<'_, C, S>,
+    initial_voters: &[NodeId],
+    expected: &ForceNewConfigPlan,
     _ack: DataLossAcknowledged,
 ) -> Result<ForceNewConfigOutcome, ForceConfigError>
 where
@@ -305,15 +430,8 @@ where
     C: Clone + std::fmt::Debug + Serialize + DeserializeOwned,
     S: StateMachine<C> + Serialize + DeserializeOwned,
 {
-    let records = PersistedState::<C, S>::recover(env, file)
-        .await
-        .map_err(ForceConfigError::Wal)?;
     let node = env.node_id();
-    let fresh = plan_from_state(
-        &node,
-        initial_voters,
-        PersistedState::<C, S>::replay(records),
-    )?;
+    let fresh = plan_from_state(&node, initial_voters, target.recovered(env).await?)?;
     if &fresh != expected {
         return Err(ForceConfigError::PlanChanged);
     }
@@ -324,9 +442,8 @@ where
         });
     }
 
-    let original = read_wal(env, file).await?;
-    let backup = format!("{file}.pre-force-new-config.{}", fresh.new_term);
-    env.replace(&backup, &original).await?;
+    let backup = format!("{}.pre-force-new-config.{}", target.file(), fresh.new_term);
+    target.backup(env, &backup).await?;
 
     let mut config = BTreeSet::new();
     config.insert(node.clone());
@@ -341,10 +458,7 @@ where
         config: Some(config),
         learners: Some(BTreeSet::new()),
     });
-    let mut bytes = PersistedState::<C, S>::encode_record(&hard);
-    bytes.extend(PersistedState::<C, S>::encode_record(&entry));
-    env.append(file, &bytes).await?;
-    env.sync(file).await?;
+    target.append(env, &[hard, entry]).await?;
 
     Ok(ForceNewConfigOutcome {
         plan: fresh,

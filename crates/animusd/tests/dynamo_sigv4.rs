@@ -16,11 +16,10 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use animus_dynamo::sigv4::{self, SigV4Request};
-use animusd::config::NodeRole;
-use animusd::{ClusterConfig, DynamoAuthConfig, Node, RoleAddrs, StorageBackend};
+use animusd::{ClusterConfig, DynamoAuthConfig, Node, StorageBackend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -37,51 +36,21 @@ const TEST_REGION: &str = "us-east-1";
 const TEST_SERVICE: &str = "dynamodb";
 
 /// Bring up a single node with a `dynamo_auth` section (ADR 0057),
-/// retrying the port-TOCTOU race exactly like `support::start_single_node`
-/// does (that helper always builds a config with `dynamo_auth: None`, so
-/// this file needs its own copy that populates it) — the minimal
-/// support-helper variant this suite needs, kept local per this codebase's
-/// own "sibling test modules keep their own fixtures independent"
-/// convention (see `dynamo_ttl.rs::start_single_node_fast_ttl` for the
-/// identical precedent with a different knob).
+/// bind-and-hold with no retry loop, via `support::start_single_node_with`
+/// (`support::start_single_node` always builds a config with
+/// `dynamo_auth: None`).
 async fn start_single_node_with_auth(
     dir: &Path,
     credentials: BTreeMap<String, String>,
 ) -> (Node, ClusterConfig) {
-    let mut last_err = None;
-    for attempt in 0..10 {
-        let addrs = support::free_addrs(6);
-        let config = ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: vec![RoleAddrs {
-                id: animusd::config::node_id(0),
-                role: NodeRole::Both,
-                internal: addrs[0],
-                client: addrs[1],
-                dynamo: addrs[2],
-                admin: addrs[3],
-                intra: addrs[4],
-                console: addrs[5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            }],
-            dynamo_auth: Some(DynamoAuthConfig {
-                credentials: credentials.clone(),
-            }),
-            cluster_settings: None,
-        };
-        match animusd::run_node_with(&config, 0, dir, StorageBackend::default()).await {
-            Ok(node) => return (node, config),
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
-            }
-        }
-    }
-    panic!("single node (dynamo_auth) failed to start after 10 attempts: {last_err:?}");
+    support::start_single_node_with(
+        dir,
+        |config| config.dynamo_auth = Some(DynamoAuthConfig { credentials }),
+        |bound, config| async move {
+            animusd::run_bound_node_with(bound, &config, 0, StorageBackend::default()).await
+        },
+    )
+    .await
 }
 
 /// The credential store every test in this file that wants auth enabled

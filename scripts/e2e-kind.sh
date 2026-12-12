@@ -440,6 +440,9 @@ ADMIN_HOST="127.0.0.1"
 
 OPERATOR_PID=""
 PORT_FORWARD_PID=""
+# Background `kubectl get -w` of the StatefulSet partition (upgrade leg); see
+# the "upgrade: edit spec.image" phase.
+PART_WATCH_PID=""
 KIND_CLUSTER_UP="false"
 PHASE="setup"
 
@@ -738,6 +741,10 @@ fail() {
 
 cleanup() {
     local status=$?
+    if [ -n "$PART_WATCH_PID" ]; then
+        kill "$PART_WATCH_PID" >/dev/null 2>&1 || true
+        wait "$PART_WATCH_PID" 2>/dev/null || true
+    fi
     if [ -n "$PORT_FORWARD_PID" ]; then
         kill "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
         wait "$PORT_FORWARD_PID" 2>/dev/null || true
@@ -2424,6 +2431,17 @@ CLIENT
     phase "upgrade: edit spec.image to the current build"
     UPGRADE_NODES="$(kubectl get statefulset "$AC_NAME" -n "$NAMESPACE" -o jsonpath='{.spec.replicas}')"
     UPGRADE_T0="$(date +%s)"
+    # The operator holds `partition = replicas` only until its first gate check
+    # passes (well under the 2s poll below), so polling can miss it: the nightly
+    # failed twice with "saw: 0 3 2 1" while the operator log showed it applying
+    # partition=4 (runs 44308763579, 47849202838). A watch delivers every
+    # StatefulSet update, so start one BEFORE the patch and judge from it.
+    PART_WATCH_FILE="${WORKDIR}/partition-watch.txt"
+    : >"$PART_WATCH_FILE"
+    kubectl get statefulset "$AC_NAME" -n "$NAMESPACE" -w \
+        -o jsonpath='{.spec.updateStrategy.rollingUpdate.partition}{"\n"}' \
+        >"$PART_WATCH_FILE" 2>/dev/null &
+    PART_WATCH_PID=$!
     kubectl patch animuscluster "$AC_NAME" -n "$NAMESPACE" --type merge \
         -p "$(jq -n --arg img "$ANIMUSD_IMAGE" '{spec: {image: $img}}')"
 
@@ -2461,6 +2479,18 @@ CLIENT
         fi
         sleep 2
     done
+    # Let the watch deliver its last events, then stop it and take the
+    # authoritative partition history (an absent field reads as 0).
+    sleep 2
+    kill "$PART_WATCH_PID" >/dev/null 2>&1 || true
+    wait "$PART_WATCH_PID" 2>/dev/null || true
+    PART_WATCH_PID=""
+    SEEN_PARTITIONS=""
+    while read -r p; do
+        p="${p:-0}"
+        grep -qw -- "$p" <<<"$SEEN_PARTITIONS" || SEEN_PARTITIONS="${SEEN_PARTITIONS} ${p}"
+    done <"$PART_WATCH_FILE"
+    if grep -qw -- "$UPGRADE_NODES" <<<"$SEEN_PARTITIONS"; then SAW_PARTITION_CLOSED="true"; fi
     log "roll complete in $(($(date +%s) - UPGRADE_T0))s; partitions seen:${SEEN_PARTITIONS}; min ready ${MIN_READY}/${UPGRADE_NODES}"
     [ "$SAW_IN_PROGRESS" = "true" ] || fail "status.upgrade.phase was never InProgress during the roll"
     [ "$SAW_PARTITION_CLOSED" = "true" ] ||

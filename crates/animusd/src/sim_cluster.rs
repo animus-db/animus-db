@@ -567,6 +567,8 @@ fn preferred_leader_disabled() -> bool {
 /// genuinely cold node's `ctx.control.last_applied() == 0` window guards
 /// against in production.
 fn spawn_reconciler_loop(ctx: SimNodeCtx, mut reconciler: SimReconciler) {
+    // ADR 0077 phase 2: the mailbox the admin action reaches this loop by.
+    let mut recovery_rx = ctx.edge.install_tablet_recovery();
     ctx.env.clone().spawn_task(async move {
         let watch = ctx.control.metadata_watch();
         let mut last_seen = watch.latest();
@@ -577,7 +579,15 @@ fn spawn_reconciler_loop(ctx: SimNodeCtx, mut reconciler: SimReconciler) {
             let fallback = reconciler
                 .next_wake()
                 .map_or(RECONCILER_FALLBACK, |w| w.min(RECONCILER_FALLBACK));
-            let _ = futures::future::select(watch.changed(last_seen), env.sleep(fallback)).await;
+            let mut recovery_request = None;
+            {
+                use futures::StreamExt;
+                let timers = futures::future::select(watch.changed(last_seen), env.sleep(fallback));
+                match futures::future::select(Box::pin(timers), recovery_rx.next()).await {
+                    futures::future::Either::Right((req, _)) => recovery_request = req,
+                    futures::future::Either::Left(_) => {}
+                }
+            }
             // Coalesce: take the freshest observed index regardless of
             // which arm woke the loop, mirroring `tablet_host_reconciler_
             // loop`'s own identical comment.
@@ -604,6 +614,9 @@ fn spawn_reconciler_loop(ctx: SimNodeCtx, mut reconciler: SimReconciler) {
                 regions,
                 preferred_leader,
             };
+            if let Some(req) = recovery_request {
+                reconciler.force_new_configuration(&view, req).await;
+            }
             reconciler.tick(&view).await;
         }
     });
@@ -5045,6 +5058,12 @@ impl SimCluster {
     /// check (`sim_cluster_admin::metric_references_exist_in_exposition`).
     pub(crate) fn metrics_text(&self, node: u64) -> String {
         self.shared.ctx(node).metrics_text()
+    }
+
+    /// `node`'s request-latency histograms (ADR 0015's histogram amendment),
+    /// merged across its role sinks.
+    pub(crate) fn latency_snapshot(&self, node: u64) -> animus_env::metrics::LatencySnapshot {
+        self.shared.ctx(node).latency_snapshot()
     }
 
     /// Run an admin HTTP-JSON request against `node`'s own `ClientCtx` (ADR

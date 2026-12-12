@@ -4,8 +4,10 @@ name: soak
 # loopback, a continuous recorded workload, the animus-test oracles per epoch
 # and per-node resource-trend assertions.
 #
-# NOT a required check, never per-push. GitHub-hosted jobs cap at 6h, so the
-# 7-day exit run is a documented command for dedicated hardware (docs/soak.md).
+# Two legs: bare processes (`soak`) and the operator on kind (`soak-kind`,
+# scripts/soak-kind.sh). NOT a required check, never per-push. GitHub-hosted
+# jobs cap at 6h, so the 7-day exit run is a documented command for dedicated
+# hardware (docs/soak.md): ANIMUS_SOAK_DURATION=7d scripts/soak-kind.sh
 # A red run is a finding: triage it, never retry or quarantine.
 on:
   schedule:
@@ -22,9 +24,17 @@ on:
         required: false
         default: ""
       restart_every:
-        description: "ANIMUS_SOAK_RESTART_EVERY epochs (kill -9 + restart a node); 0 = never"
+        description: "ANIMUS_SOAK_RESTART_EVERY epochs (kill -9 + restart a node / force-delete a pod); 0 = never"
         required: false
         default: "4"
+      kind_duration:
+        description: "operator-on-kind leg: ANIMUS_SOAK_DURATION (default 45m; keep under 5h)"
+        required: false
+        default: "45m"
+      roll_every:
+        description: "operator-on-kind leg: ANIMUS_SOAK_ROLL_EVERY epochs (rolling restart of every pod); 0 = never"
+        required: false
+        default: "6"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -35,6 +45,7 @@ env:
 
 jobs:
   soak:
+    name: soak (bare processes)
     runs-on: ubuntu-latest
     timeout-minutes: 345
     steps:
@@ -68,4 +79,46 @@ jobs:
         with:
           name: soak-failure
           path: ${{ runner.temp }}/soak-out
+          if-no-files-found: ignore
+
+  # Operator-on-kind leg (production-readiness A-1): the same driver against an
+  # operator-managed AnimusCluster on a kind cluster, with pod-delete and
+  # rolling-restart faults (scripts/soak-kind.sh, docs/soak.md). UNVERIFIED
+  # until its first run: a setup failure here is a bug in the script.
+  soak-kind:
+    name: soak (operator on kind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.96)
+        uses: dtolnay/rust-toolchain@1.96.0
+
+      - name: Cache cargo registry + build output
+        uses: Swatinem/rust-cache@v2
+
+      # kind, kubectl, helm and docker are preinstalled on ubuntu-latest (the
+      # same assumption e2e-kind.yml makes).
+      - name: Run kind soak
+        env:
+          ANIMUS_SOAK_DURATION: ${{ github.event.inputs.kind_duration || '45m' }}
+          ANIMUS_SOAK_SEED: ${{ github.event.inputs.seed }}
+          ANIMUS_SOAK_RESTART_EVERY: ${{ github.event.inputs.restart_every || '4' }}
+          ANIMUS_SOAK_ROLL_EVERY: ${{ github.event.inputs.roll_every || '6' }}
+          SOAK_OUT: ${{ runner.temp }}/soak-kind-out
+          SOAK_KEEP_CLUSTER: "0"
+          SOAK_MIN_FREE_GB: "10"
+        run: scripts/soak-kind.sh
+
+      # trend-summary.txt and samples.csv are always written; a failure adds
+      # history.json, op-trace.txt, violations.txt, every pod's log (current and
+      # previous), describe/events, and the operator's log.
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-kind-results
+          path: ${{ runner.temp }}/soak-kind-out
           if-no-files-found: ignore

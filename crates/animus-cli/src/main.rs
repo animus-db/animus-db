@@ -241,6 +241,8 @@ const ADMIN_USAGE: &str = "  admin <subcommand> <admin-addr> [args]:\n    \
     stream-grow <admin-addr> <table>\n    \
     flush|compact <admin-addr> <tablet>\n    \
     reconfigure <admin-addr> <tablet> <voter,voter,...>\n    \
+    tablet-force-new-config <survivor-admin-addr> <tablet> [--expect-last-log-index N] \
+[--acknowledge-data-loss]   (plan unless acknowledged; ADR 0077)\n    \
     drain <admin-addr> <node-id> [--force]\n    \
     drain-status <admin-addr> <node-id>\n    \
     remove <admin-addr> <node-id>\n    \
@@ -1009,6 +1011,30 @@ fn admin_request(
                 .collect();
             let body = serde_json::json!({"tablet": tablet, "voters": voters}).to_string();
             ("POST", "/admin/raftkv/reconfigure".into(), Some(body))
+        }
+        // `POST /admin/tablet/force-new-config` (ADR 0077 phase 2): recover a
+        // tablet group that lost its voter majority from THIS node's replica.
+        // Without `--acknowledge-data-loss` the server only plans.
+        "tablet-force-new-config" => {
+            let tablet: u64 = arg(2)
+                .ok_or("tablet-force-new-config needs <tablet>")?
+                .parse()
+                .map_err(|_| "tablet must be a number")?;
+            let ack = args.iter().skip(3).any(|a| a == "--acknowledge-data-loss");
+            let mut body = serde_json::json!({"tablet": tablet, "acknowledge_data_loss": ack});
+            if let Some(pos) = args.iter().position(|a| a == "--expect-last-log-index") {
+                let n: u64 = args
+                    .get(pos + 1)
+                    .ok_or("--expect-last-log-index needs a number")?
+                    .parse()
+                    .map_err(|_| "--expect-last-log-index must be a number")?;
+                body["expect_last_log_index"] = serde_json::json!(n);
+            }
+            (
+                "POST",
+                "/admin/tablet/force-new-config".into(),
+                Some(body.to_string()),
+            )
         }
         "drain" => {
             let node = arg(2).ok_or("drain needs <node-id>")?;
@@ -2587,6 +2613,33 @@ mod tests {
     fn flush_and_compact_reject_a_non_numeric_tablet() {
         assert!(admin_request("flush", &args(&["not-a-number"])).is_err());
         assert!(admin_request("compact", &args(&["not-a-number"])).is_err());
+    }
+
+    #[test]
+    fn tablet_force_new_config_plans_unless_acknowledged() {
+        let (method, path, body) = admin_request("tablet-force-new-config", &args(&["7"])).unwrap();
+        assert_eq!(
+            (method, path.as_str()),
+            ("POST", "/admin/tablet/force-new-config")
+        );
+        let v: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+        assert_eq!(v["tablet"], 7);
+        assert_eq!(v["acknowledge_data_loss"], false);
+        let (_, _, body) = admin_request(
+            "tablet-force-new-config",
+            &args(&[
+                "7",
+                "--expect-last-log-index",
+                "42",
+                "--acknowledge-data-loss",
+            ]),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+        assert_eq!(v["acknowledge_data_loss"], true);
+        assert_eq!(v["expect_last_log_index"], 42);
+        assert!(admin_request("tablet-force-new-config", &args(&[])).is_err());
+        assert!(admin_request("tablet-force-new-config", &args(&["x"])).is_err());
     }
 
     #[test]

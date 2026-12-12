@@ -25,6 +25,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
+
+use crate::latency::LatencyHistograms;
+pub use crate::latency::{LatencySnapshot, OpClass, OpStatus, nanos_as_seconds};
+
+/// The finite `le` labels (seconds) of every latency histogram.
+#[must_use]
+pub fn latency_bucket_les() -> &'static [&'static str] {
+    &crate::latency::LATENCY_BUCKET_LE
+}
 
 /// The metrics this seam knows how to record (ADR 0015) — control-plane Raft and
 /// leaderless-AP data-plane counters. Each variant maps to one slot in the
@@ -1704,6 +1714,10 @@ pub struct MetricSink {
     /// not (0). A gauge (settable both ways) rather than a counter because
     /// leadership is a *level*, not an event count.
     is_leader: AtomicI64,
+    /// Request-latency histograms per op class and status (ADR 0015's
+    /// histogram amendment). Not part of the closed counter enum: bucketed,
+    /// labelled, exported separately.
+    latency: LatencyHistograms,
 }
 
 impl Default for MetricSink {
@@ -1712,11 +1726,17 @@ impl Default for MetricSink {
             // `AtomicU64` is not `Copy`, so build the array element-wise.
             counters: std::array::from_fn(|_| AtomicU64::new(0)),
             is_leader: AtomicI64::new(0),
+            latency: LatencyHistograms::default(),
         }
     }
 }
 
 impl MetricSink {
+    /// Record one request's latency (see [`LatencyHistograms::observe`]).
+    pub fn observe_latency(&self, class: OpClass, status: OpStatus, latency: Duration) {
+        self.latency.observe(class, status, latency);
+    }
+
     /// Add `n` to `metric`'s counter (relaxed; recording needs no ordering).
     pub fn incr_by(&self, metric: Metric, n: u64) {
         self.counters[metric.slot()].fetch_add(n, Ordering::Relaxed);
@@ -1767,6 +1787,7 @@ impl MetricSink {
         MetricSnapshot {
             counters,
             is_leader: self.leader_gauge(),
+            latency: self.latency.snapshot(),
         }
     }
 }
@@ -1831,6 +1852,12 @@ impl MetricsHandle {
         self.sink.set_max(metric, value);
     }
 
+    /// Record one request's latency into the per-class histogram. The caller
+    /// measures `latency` from two `env.now()` readings; this reads no clock.
+    pub fn observe_latency(&self, class: OpClass, status: OpStatus, latency: Duration) {
+        self.sink.observe_latency(class, status, latency);
+    }
+
     /// Set the leadership gauge.
     pub fn set_leader(&self, leader: bool) {
         self.sink.set_leader(leader);
@@ -1869,6 +1896,8 @@ pub struct MetricSnapshot {
     pub counters: BTreeMap<Metric, u64>,
     /// The leadership gauge (1 = leader, 0 = not).
     pub is_leader: i64,
+    /// The request-latency histograms (exported after the counters).
+    pub latency: LatencySnapshot,
 }
 
 impl MetricSnapshot {
@@ -1889,6 +1918,7 @@ impl MetricSnapshot {
         out.push_str("control_is_leader ");
         out.push_str(&self.is_leader.to_string());
         out.push('\n');
+        out.push_str(&self.latency.to_text());
         out
     }
 }
@@ -1928,7 +1958,7 @@ mod tests {
         let text = h.snapshot().to_text();
         assert!(text.starts_with("control_elections_started 0\n"));
         assert!(text.contains("control_snapshot_installs 3\n"));
-        assert!(text.ends_with("control_is_leader 0\n"));
+        assert!(text.contains("control_is_leader 0\n# HELP dynamo_request_duration_seconds "));
         assert_eq!(text, h.snapshot().to_text());
     }
 

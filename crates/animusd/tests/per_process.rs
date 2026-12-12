@@ -52,62 +52,57 @@ async fn put_retry(addr: SocketAddr, key: &[u8], value: &[u8]) -> ClientResponse
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn per_process_nodes_form_a_cluster_from_shared_config() {
     let n = 3;
-    // Start each node independently, as separate processes would — wrapped in the
-    // documented **port-TOCTOU retry** (`free_addrs` releases the probed ports
-    // before `run_node` rebinds them, so a concurrent test binary can steal one;
-    // re-allocate fresh ports and retry the bring-up as a unit).
+    // Start each node independently, as separate processes would, through
+    // `run_node` (the entry point `--config --node I` uses, which binds its
+    // own listeners from the config file — that path is what this test
+    // covers, so it deliberately does not use `Node::bind`/`run_bound_node`).
+    // No retry loop (issue #1433): `reserve_addrs` allocates every port by
+    // binding it and holding the socket for the life of this test process, so
+    // no other test or process can be handed one before `run_node` binds it
+    // (see `docs/lessons/testing/2026-09-20-allocate-test-ports-by-binding-
+    // and-holding-never-probe-and-release.md`); a bind or start failure here
+    // is genuine local resource exhaustion and panics immediately.
     let dir = support::panic_safe_tempdir();
-    let mut brought_up = None;
-    'attempts: for attempt in 0..16 {
-        let addrs = support::free_addrs(n * 6);
-        let nodes_cfg: Vec<RoleAddrs> = (0..n)
-            .map(|i| RoleAddrs {
-                id: animusd::config::node_id(i),
-                role: animusd::config::NodeRole::Both,
-                internal: addrs[6 * i],
-                client: addrs[6 * i + 1],
-                dynamo: addrs[6 * i + 2],
-                admin: addrs[6 * i + 3],
-                intra: addrs[6 * i + 4],
-                console: addrs[6 * i + 5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            })
-            .collect();
-        let config = ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: nodes_cfg,
-            dynamo_auth: None,
-            cluster_settings: None,
-        };
+    let addrs = support::reserve_addrs(n * 6);
+    let nodes_cfg: Vec<RoleAddrs> = (0..n)
+        .map(|i| RoleAddrs {
+            id: animusd::config::node_id(i),
+            role: animusd::config::NodeRole::Both,
+            internal: addrs[6 * i],
+            client: addrs[6 * i + 1],
+            dynamo: addrs[6 * i + 2],
+            admin: addrs[6 * i + 3],
+            intra: addrs[6 * i + 4],
+            console: addrs[6 * i + 5],
+            advertise_host: None,
+            tls: None,
+            encryption_key_path: None,
+            labels: Default::default(),
+            overload: None,
+        })
+        .collect();
+    let config = ClusterConfig {
+        version: animusd::config::CLUSTER_CONFIG_VERSION,
+        nodes: nodes_cfg,
+        dynamo_auth: None,
+        cluster_settings: None,
+    };
 
-        // The config round-trips through JSON exactly as it would on disk between
-        // processes.
-        let config = ClusterConfig::from_json(&config.to_json()).unwrap();
+    // The config round-trips through JSON exactly as it would on disk between
+    // processes.
+    let config = ClusterConfig::from_json(&config.to_json()).unwrap();
 
-        let mut nodes = Vec::new();
-        for i in 0..n {
-            match animusd::run_node(&config, i, dir.path().join(format!("node-{attempt}-{i}")))
-                .await
-            {
-                Ok(node) => nodes.push(node),
-                Err(_) => {
-                    for node in &nodes {
-                        node.shutdown_graceful().await;
-                    }
-                    sleep(Duration::from_millis(50)).await;
-                    continue 'attempts;
-                }
-            }
-        }
-        brought_up = Some((nodes, config));
-        break;
+    let mut nodes = Vec::new();
+    for i in 0..n {
+        let node = tokio::time::timeout(
+            Duration::from_secs(60),
+            animusd::run_node(&config, i, dir.path().join(format!("node-{i}"))),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("per_process: node {i} did not start within 60s"))
+        .unwrap_or_else(|e| panic!("per_process: node {i} failed to start: {e}"));
+        nodes.push(node);
     }
-    let (nodes, config) =
-        brought_up.expect("could not bring up cluster after retries (ports kept getting stolen)");
 
     support::await_bootstrap(&nodes).await;
 
