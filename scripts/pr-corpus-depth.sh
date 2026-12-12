@@ -54,6 +54,7 @@ simcluster|crates/animusd/src/sim_cluster_corpus\.rs|1|ANIMUS_SIMCLUSTER_SEEDS=2
 dynamo_wire|crates/animusd/src/sim_cluster_dynamo_corpus\.rs|1|ANIMUS_DYNAMO_WIRE_SEEDS=25|cargo test -p animusd --lib sim_cluster_dynamo_corpus
 zone_placement|crates/animusd/src/sim_cluster_zone_placement\.rs|3|ANIMUS_ZONE_PLACEMENT_SEEDS=25|cargo test -p animusd --lib sim_cluster_zone_placement
 split_relocation|crates/animusd/src/sim_cluster_split_relocation\.rs|2|ANIMUS_SPLIT_RELOCATION_SEEDS=20|cargo test -p animusd --lib sim_cluster_split_relocation
+tablet_recovery|crates/animusd/src/sim_cluster_tablet_recovery\.rs crates/animus-control/src/recover\.rs|2|ANIMUS_TABLET_RECOVERY_SEEDS=8|cargo test -p animusd --lib sim_cluster_tablet_recovery
 export_import|crates/animus-test/tests/it/export_import_fault_corpus\.rs|1|ANIMUS_EXPORT_IMPORT_SEEDS=40|cargo test -p animus-test --test it export_import_fault_corpus::
 s3_fault|crates/animus-test/tests/it/s3_fault_corpus\.rs|1|ANIMUS_S3_FAULT_SEEDS=100|cargo test -p animus-test --test it s3_fault_corpus::
 heartbeat|crates/animus-cp-data/tests/it/heartbeat_batch_corpus\.rs|1|ANIMUS_HEARTBEAT_SEEDS=40|cargo test -p animus-cp-data --test it heartbeat_batch_corpus::
