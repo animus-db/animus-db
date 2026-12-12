@@ -19,6 +19,7 @@ mod failure_detection;
 mod follower_commit_cap;
 mod follower_visibility;
 mod force_new_configuration;
+mod force_new_configuration_shared;
 mod format_fixtures;
 mod gate_enforcement;
 mod generic_state_machine;
