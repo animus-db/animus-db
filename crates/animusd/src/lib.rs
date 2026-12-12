@@ -22229,6 +22229,7 @@ mod client_cancellation_tests {
             sleep(Duration::from_millis(50)).await;
         };
 
+        let leader_term = nodes[leader_idx].edge.local_cp(tablet).map(|g| g.term());
         // Strand the leader: kill the other two replicas so a *new*
         // propose on the leader is durably appended locally (`Accepted`)
         // but can never reach the 2-of-3 commit quorum it needs -- exactly
@@ -22301,7 +22302,30 @@ mod client_cancellation_tests {
         .await
         .expect("send put to stranded leader");
         sleep(Duration::from_millis(100)).await;
-        // Abandon the connection without ever reading a reply -- exactly
+        // Precondition (issue #1474): the stranding write must still be
+        // *stuck* -- unanswered -- when it is abandoned. If the leader
+        // answered it early (a stepped-down leader's `NotLeader`/forward
+        // error, a `Busy`, or a normal commit through a replica that was not
+        // really gone) the abandon is a between-requests EOF, which is by
+        // design never counted, and the 5s wait below would just burn its
+        // whole budget and blame the cancellation mechanism. Fail here, fast,
+        // naming what actually answered and the leader's own role and term.
+        let early = timeout(
+            Duration::from_millis(1),
+            crate::read_frame::<ClientResponse, _>(&mut stream),
+        )
+        .await;
+        if let Ok(reply) = early {
+            let group = nodes[leader_idx].edge.local_cp(tablet);
+            panic!(
+                "the stranding write was answered before it was abandoned (so there was nothing \
+                 to cancel): {reply:?}; survivor is_leader={:?} term={:?} (was term \
+                 {leader_term:?} when chosen)",
+                group.as_ref().map(|g| g.is_leader()),
+                group.as_ref().map(|g| g.term()),
+            );
+        }
+        // Abandon the connection without ever reading a reply        // Abandon the connection without ever reading a reply -- exactly
         // the scenario this mechanism exists for (a forwarder's own
         // `FORWARD_HOP_TIMEOUT`, or a plain client disconnect).
         stream.shutdown().await.ok();
