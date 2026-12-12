@@ -38,7 +38,7 @@ the first checks, then points to the full procedure):
 [quorum-risk.md](quorum-risk.md), [control-plane-leader.md](control-plane-leader.md),
 [tablet-leaderless.md](tablet-leaderless.md), [replica-health.md](replica-health.md),
 [engine-recovery.md](engine-recovery.md), [txn-recovery.md](txn-recovery.md),
-[errors-5xx.md](errors-5xx.md), [throttling.md](throttling.md), [auth.md](auth.md),
+[errors-5xx.md](errors-5xx.md), [latency.md](latency.md), [throttling.md](throttling.md), [auth.md](auth.md),
 [network.md](network.md), [stream-backlog.md](stream-backlog.md),
 [disk-space.md](disk-space.md), [cert-expiry.md](cert-expiry.md);
 `node-down.md` is shared with the node alerts.

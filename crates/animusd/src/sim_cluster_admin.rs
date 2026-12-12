@@ -1300,21 +1300,47 @@ fn words(line: &str) -> Vec<(&str, usize, usize)> {
 fn run_metric_references_exist_in_exposition(seed: u64) {
     let cluster = SimCluster::new(seed, 3, 3);
 
-    // The real exposition (`GET /metrics` text): `name value` per line.
     let text = cluster.metrics_text(0);
+    // The real exposition (`GET /metrics` text): `name value` per line, plus
+    // the request-latency histogram family (ADR 0015's histogram amendment):
+    // `# HELP`/`# TYPE` comments and labelled `name_bucket{..} v`,
+    // `name_sum{..} v`, `name_count{..} v` lines. Comments are skipped, a
+    // label set is stripped, and a histogram family `f` exposes the names
+    // `f`, `f_bucket`, `f_sum` and `f_count` (a doc may cite the family
+    // itself, e.g. in a `histogram_quantile` explanation).
     let exposed: std::collections::BTreeSet<String> = text
         .lines()
-        .filter_map(|l| l.split_once(' ').map(|(n, _)| n.to_owned()))
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once(' ').map(|(n, _)| n))
+        .map(|n| n.split('{').next().unwrap_or(n).to_owned())
         .collect();
-    // The registry: every closed-enum name, plus the one gauge.
+    let family = animus_env::latency::REQUEST_LATENCY_FAMILY;
+    for suffix in ["_bucket", "_sum", "_count"] {
+        assert!(
+            exposed.contains(&format!("{family}{suffix}")),
+            "seed={seed}: histogram series {family}{suffix} missing from /metrics"
+        );
+    }
+    assert!(
+        text.contains(&format!("# TYPE {family} histogram\n")),
+        "seed={seed}: histogram family must be typed"
+    );
+    let mut exposed = exposed;
+    exposed.insert(family.to_owned());
+    // The registry: every closed-enum name, the one gauge, and the histogram
+    // family with its three suffixes.
     let mut registry: std::collections::BTreeSet<String> = animus_env::metrics::Metric::ALL
         .iter()
         .map(|m| m.name().to_owned())
         .collect();
     registry.insert("control_is_leader".to_owned());
+    registry.insert(family.to_owned());
+    for suffix in ["_bucket", "_sum", "_count"] {
+        registry.insert(format!("{family}{suffix}"));
+    }
     assert_eq!(
         exposed, registry,
-        "seed={seed}: the /metrics exposition and the registry (Metric::ALL + control_is_leader) disagree"
+        "seed={seed}: the /metrics exposition and the registry (Metric::ALL + control_is_leader + histogram family) disagree"
     );
     // The JSON admin view is the same surface (counters + `is_leader`).
     let mut cluster = cluster;
@@ -1329,6 +1355,12 @@ fn run_metric_references_exist_in_exposition(seed: u64) {
         .collect();
     assert!(v.get("is_leader").is_some(), "seed={seed}: {v}");
     json_names.insert("control_is_leader".to_owned());
+    // The JSON view carries the histograms under `request_latency` (an array
+    // of per-series objects), not as flat counters.
+    assert!(v["request_latency"].is_array(), "seed={seed}: {v}");
+    for n in ["", "_bucket", "_sum", "_count"] {
+        json_names.insert(format!("{family}{n}"));
+    }
     assert_eq!(
         json_names, exposed,
         "seed={seed}: /admin/metrics and /metrics expose different names"
@@ -1436,4 +1468,124 @@ fn run_metric_references_exist_in_exposition(seed: u64) {
 #[test]
 fn metric_references_exist_in_exposition() {
     run_metric_references_exist_in_exposition(env_seed(0xC085_0F04));
+}
+
+/// The request-latency histogram (ADR 0015's histogram amendment): a request
+/// lands in exactly its own op class's histogram, errors land under their own
+/// status, `/metrics` and `/admin/metrics` agree, and timing is virtual-time
+/// (`env.now()`), so a seed reproduces it.
+fn run_request_latency_histogram_lands_in_the_right_class(seed: u64) {
+    use animus_env::metrics::{OpClass, OpStatus};
+    let mut cluster = SimCluster::new(seed, 3, 3);
+    let (status, ct) = create_table_via_wire(
+        &mut cluster,
+        0,
+        r#"{"TableName":"lat","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
+            "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}]}"#,
+    );
+    assert_eq!(status, 200, "seed={seed}: CreateTable: {ct}");
+    let count = |cluster: &SimCluster, class: OpClass, status: OpStatus| {
+        cluster.latency_snapshot(0).get(class, status).count()
+    };
+    let before: Vec<u64> = OpClass::ALL
+        .iter()
+        .map(|c| count(&cluster, *c, OpStatus::Ok))
+        .collect();
+    // `CreateTable` is `Other`.
+    assert_eq!(before[6], 1, "seed={seed}: CreateTable lands in `other`");
+    let (st, b) = cluster.dynamo(
+        0,
+        "DynamoDB_20120810.PutItem",
+        br#"{"TableName":"lat","Item":{"id":{"S":"a"}}}"#,
+    );
+    assert_eq!(st, 200, "seed={seed}: {b}");
+    let (st, b) = cluster.dynamo(
+        0,
+        "DynamoDB_20120810.GetItem",
+        br#"{"TableName":"lat","Key":{"id":{"S":"a"}},"ConsistentRead":true}"#,
+    );
+    assert_eq!(st, 200, "seed={seed}: {b}");
+    let (st, b) = cluster.dynamo(
+        0,
+        "DynamoDB_20120810.GetItem",
+        br#"{"TableName":"lat","Key":{"id":{"S":"a"}}}"#,
+    );
+    assert_eq!(st, 200, "seed={seed}: {b}");
+    let (st, b) = cluster.dynamo(0, "DynamoDB_20120810.Scan", br#"{"TableName":"lat"}"#);
+    assert_eq!(st, 200, "seed={seed}: {b}");
+    // A validation error: a missing table is an error-status `read_eventual`.
+    let (st, _) = cluster.dynamo(
+        0,
+        "DynamoDB_20120810.GetItem",
+        br#"{"TableName":"nope","Key":{"id":{"S":"a"}}}"#,
+    );
+    assert_eq!(st, 400, "seed={seed}");
+
+    let after = |c: OpClass, s: OpStatus| count(&cluster, c, s);
+    assert_eq!(after(OpClass::Write, OpStatus::Ok), 1, "seed={seed}: put");
+    assert_eq!(
+        after(OpClass::ReadConsistent, OpStatus::Ok),
+        1,
+        "seed={seed}: ConsistentRead:true get"
+    );
+    assert_eq!(
+        after(OpClass::ReadEventual, OpStatus::Ok),
+        1,
+        "seed={seed}: default get"
+    );
+    assert_eq!(
+        after(OpClass::QueryScan, OpStatus::Ok),
+        1,
+        "seed={seed}: scan"
+    );
+    assert_eq!(after(OpClass::Batch, OpStatus::Ok), 0, "seed={seed}");
+    assert_eq!(after(OpClass::Transaction, OpStatus::Ok), 0, "seed={seed}");
+    assert_eq!(
+        after(OpClass::ReadEventual, OpStatus::Error),
+        1,
+        "seed={seed}: the failed get is an error-status observation"
+    );
+    assert_eq!(after(OpClass::Write, OpStatus::Error), 0, "seed={seed}");
+
+    // The exposition carries the same counts, cumulative, with the `+Inf`
+    // bucket equal to `_count`.
+    let text = cluster.metrics_text(0);
+    for (class, n) in [("write", 1), ("read_consistent", 1), ("query_scan", 1)] {
+        let l = format!("op_class=\"{class}\",status=\"ok\"");
+        let inf = format!("dynamo_request_duration_seconds_bucket{{{l},le=\"+Inf\"}} {n}\n");
+        let cnt = format!("dynamo_request_duration_seconds_count{{{l}}} {n}\n");
+        assert!(
+            text.contains(&inf),
+            "seed={seed}: missing `{inf}` in\n{text}"
+        );
+        assert!(text.contains(&cnt), "seed={seed}: missing `{cnt}`");
+    }
+    let (status, body) = cluster.admin(0, "GET", "/admin/metrics", "", &[]);
+    assert_eq!(status, 200, "seed={seed}: {body}");
+    let v = json(&body);
+    let series = v["request_latency"].as_array().expect("array");
+    let write = series
+        .iter()
+        .find(|e| e["op_class"] == "write" && e["status"] == "ok")
+        .unwrap_or_else(|| panic!("seed={seed}: no write/ok series in {v}"));
+    assert_eq!(write["count"], 1, "seed={seed}: {write}");
+    assert_eq!(
+        write["buckets"].as_array().map(Vec::len),
+        Some(15),
+        "seed={seed}: 14 finite buckets + +Inf"
+    );
+    // The other nodes saw none of this.
+    assert_eq!(
+        cluster
+            .latency_snapshot(1)
+            .get(OpClass::Write, OpStatus::Ok)
+            .count(),
+        0,
+        "seed={seed}: node 1 served no write"
+    );
+}
+
+#[test]
+fn request_latency_histogram_lands_in_the_right_class() {
+    run_request_latency_histogram_lands_in_the_right_class(env_seed(0xC085_0F05));
 }

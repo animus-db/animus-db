@@ -43,6 +43,26 @@ groups:
           sum(rate(dynamo_responses_5xx[30d]))
             /
           clamp_min(sum(rate(dynamo_requests_total[30d])), 1e-9)
+      # Latency SLIs (R-01 F-2): server-side request latency per op class from
+      # the `dynamo_request_duration_seconds` histogram (ADR 0015's histogram
+      # amendment). Select `status="ok"` for an SLI: a fast validation error or
+      # throttle must not flatter the percentile. `histogram_quantile` is a
+      # linear estimate inside a bucket, so its error is bounded by the bucket
+      # width (0.5 ms to 10 s, fixed), and a p99 above 10 s reads as 10 s.
+      # Aggregated over all nodes; keep `by (instance, ...)` variants for a
+      # per-node drill-down.
+      - record: animus:dynamo_request_duration_seconds:p99_rate5m
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le, op_class, status) (rate(dynamo_request_duration_seconds_bucket[5m])))
+      - record: animus:dynamo_request_duration_seconds:p99_rate1h
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le, op_class, status) (rate(dynamo_request_duration_seconds_bucket[1h])))
+      - record: animus:dynamo_request_duration_seconds:p50_rate5m
+        expr: |
+          histogram_quantile(0.50,
+            sum by (le, op_class, status) (rate(dynamo_request_duration_seconds_bucket[5m])))
       # Linearizable-read SLI: fraction of ReadIndex barriers that did not
       # confirm before their deadline.
       - record: animus:linearizable_read_barrier_failures:ratio_rate5m
@@ -243,6 +263,27 @@ groups:
           summary: "Availability SLO error budget burning 6x"
           description: "6h 5xx ratio {{ $value | humanizePercentage }}; a ticket-level burn."
           runbook_url: "https://github.com/animus-db/animus-db/blob/main/docs/runbook/errors-5xx.md"
+      # Latency target alert, one rule that fires per `op_class`. Every p99
+      # target is PROVISIONAL pending B-01 (no benchmark baseline exists, and
+      # none is invented here), so this ships WITHOUT target values: it fires
+      # only for an op class for which the operator has defined the series
+      # `animus:slo_latency_p99_target_seconds{op_class="..."}`, e.g. with a
+      # recording rule in a rules file of their own:
+      #   - record: animus:slo_latency_p99_target_seconds
+      #     expr: vector(<seconds>)
+      #     labels: {op_class: write}
+      # With no target series the join is empty and the alert never fires.
+      - alert: AnimusLatencyP99AboveTarget
+        expr: |
+          animus:dynamo_request_duration_seconds:p99_rate5m{status="ok"}
+            > on (op_class) group_left
+          animus:slo_latency_p99_target_seconds
+        for: 10m
+        labels: {severity: warning, component: slo}
+        annotations:
+          summary: "p99 latency of {{ $labels.op_class }} requests is above its target"
+          description: "5m p99 {{ $value | humanizeDuration }} (status=ok). The target is an operator-defined provisional value (animus:slo_latency_p99_target_seconds), pending B-01 numbers."
+          runbook_url: "https://github.com/animus-db/animus-db/blob/main/docs/runbook/latency.md"
       - alert: AnimusThrottlingHigh
         expr: animus:dynamo_throttled:ratio_rate5m > 0.05
         for: 15m
