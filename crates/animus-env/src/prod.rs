@@ -2958,12 +2958,20 @@ impl ProdEnv {
                         *first = Some(msg.clone());
                     }
                 }
+                // Bump each exported metric BEFORE its counter, and the
+                // critical pair before the total: a poller that observes a
+                // count through `spawned_task_panics()` (a `SeqCst` load of
+                // the final `fetch_add`) then also sees every earlier write,
+                // metrics included. Bumping the metric after the counter let
+                // `critical_task_panic_is_counted_separately_and_exported`
+                // read `SpawnedTaskPanics` = 0 with the count already at 1
+                // (merge queue, 2026-12-12).
                 if critical {
-                    inner.critical_task_panics.fetch_add(1, Ordering::SeqCst);
                     inner.metrics.incr(Metric::ConsensusTaskPanics);
+                    inner.critical_task_panics.fetch_add(1, Ordering::SeqCst);
                 }
-                inner.task_panics.fetch_add(1, Ordering::SeqCst);
                 inner.metrics.incr(Metric::SpawnedTaskPanics);
+                inner.task_panics.fetch_add(1, Ordering::SeqCst);
                 tracing::error!(panic = %msg, critical, "spawned task panicked (issue #939)");
                 std::panic::resume_unwind(payload);
             }

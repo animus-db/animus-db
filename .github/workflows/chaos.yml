@@ -17,8 +17,14 @@ name: chaos
 #     disk-full scenario (issue #1221) on real size-limited tmpfs mounts, which
 #     needs `sudo mount` (CAP_SYS_ADMIN); ANIMUS_CHAOS_REQUIRE_MOUNT=1 makes a
 #     runner that cannot mount a failure instead of a silent skip.
-#   - nightly: the smoke plus every longer scenario at the chaos defaults,
-#     each with a fresh random seed (printed; replay with ANIMUS_CHAOS_SEED).
+#   - the `chaos-slow-disk` job (nightly / workflow_dispatch `slow_disk` only,
+#     not per PR): a real slow disk, ext4 on a device-mapper `delay` target over
+#     a loop device (needs `sudo`, the `dm_delay` module, `dmsetup`);
+#     ANIMUS_CHAOS_REQUIRE_DMDELAY=1 makes a runner without them a failure.
+#   - nightly: the smoke plus every longer scenario at the chaos defaults
+#     (including `clock_skew`, which preloads libfaketime and is run in the
+#     main job after `apt-get install libfaketime`), each with a fresh random
+#     seed (printed; replay with ANIMUS_CHAOS_SEED).
 #   - workflow_dispatch: pick a scenario, window and seed.
 on:
   schedule:
@@ -27,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       scenario:
-        description: "smoke | kill | partition | pause | delay | mixed | disk_full | all"
+        description: "smoke | kill | partition | pause | delay | mixed | clock_skew | disk_full | slow_disk | all"
         required: false
         default: "smoke"
       secs:
@@ -65,7 +71,7 @@ jobs:
   chaos:
     name: chaos-${{ github.event_name == 'schedule' && 'nightly' || (github.event.inputs.scenario || 'smoke') }}
     runs-on: ubuntu-latest
-    if: github.event_name != 'workflow_dispatch' || github.event.inputs.scenario != 'disk_full'
+    if: github.event_name != 'workflow_dispatch' || (github.event.inputs.scenario != 'disk_full' && github.event.inputs.scenario != 'slow_disk')
     # Smoke is ~3 min of run + a debug animusd build; the nightly runs six
     # scenarios of ~2.5-4 min each. Generous on purpose: this is real
     # wall-clock work, not a deterministic SimEnv suite.
@@ -79,6 +85,17 @@ jobs:
 
       - name: Cache cargo registry + build output
         uses: Swatinem/rust-cache@v2
+
+      # The clock_skew scenario preloads libfaketime into each node (it skews
+      # one node's CLOCK_REALTIME without touching the host clock). The
+      # per-PR smoke does not need it; REQUIRE makes a missing library a
+      # failure, not a silent skip, wherever the scenario is selected.
+      - name: Install libfaketime
+        if: github.event_name == 'schedule' || github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'clock_skew'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfaketime
+          echo "ANIMUS_CHAOS_REQUIRE_FAKETIME=1" >> "$GITHUB_ENV"
 
       - name: Pick scenarios and a seed
         id: pick
@@ -109,7 +126,8 @@ jobs:
         # (they also serialize on an in-process lock).
         run: |
           cargo test -p animusd --features chaos --test chaos --locked \
-            "${{ steps.pick.outputs.tests }}" -- --nocapture --test-threads=1
+            "${{ steps.pick.outputs.tests }}" -- --nocapture --test-threads=1 \
+            --skip chaos_slow_disk
 
       # Surface what failed as annotations, which the checks API serves even
       # where the job log and the artifact below cannot be downloaded. The
@@ -189,5 +207,50 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: chaos-disk-full-failure
+          path: ${{ runner.temp }}/chaos-out
+          if-no-files-found: ignore
+
+  # Slow disk (B-1): ext4 on dm-delay over a loop device per node. Nightly and
+  # on demand only (it is ~4 minutes and needs the dm_delay module and
+  # dmsetup, which this job installs), so a PR never waits on it. The main
+  # job's `chaos_` filter would match it too, so that job skips it
+  # (`--skip chaos_slow_disk`) rather than fail on a runner with no dmsetup.
+  chaos-slow-disk:
+    name: chaos-slow-disk
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.scenario == 'slow_disk' || github.event.inputs.scenario == 'all'))
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.96)
+        uses: dtolnay/rust-toolchain@1.96.0
+
+      - name: Cache cargo registry + build output
+        uses: Swatinem/rust-cache@v2
+
+      # The delay target is a kernel module the runner image may ship
+      # unloaded: load it, then prove a delayed device can be made at all.
+      - name: Install dmsetup and load dm_delay
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dmsetup e2fsprogs
+          sudo modprobe dm_delay || sudo modprobe dm-delay
+          sudo dmsetup targets | grep -w delay
+
+      - name: Run chaos_slow_disk
+        env:
+          ANIMUS_CHAOS_REQUIRE_DMDELAY: "1"
+          ANIMUS_CHAOS_OUT: ${{ runner.temp }}/chaos-out
+        run: |
+          cargo test -p animusd --features chaos --test chaos --locked \
+            chaos_slow_disk -- --nocapture --test-threads=1
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-slow-disk-failure
           path: ${{ runner.temp }}/chaos-out
           if-no-files-found: ignore

@@ -12534,6 +12534,19 @@ unmounts after the nodes are killed, so drop the cluster before the mounts.
 
 and `spawned_task_panics` stays (still not exported).
 
+## Clock-skew and slow-disk chaos scenarios (B-1)
+
+`chaos_clock_skew` preloads `libfaketime` per node (`ChaosCluster::enable_faketime` /
+`set_clock_offset`, locator `chaos_support/clock.rs`, plan `Scenario::ClockSkew` with
+`Fault::ClockStep` / `Fault::ClockBoot` in `nemesis.rs`): live steps move `wall_now()`
+only; a boot-time offset also skews the HLC anchor (`ProdEnv::now()` = boot calendar time
++ elapsed). `chaos_slow_disk` is ext4 on dm-delay over a loop device per node
+(`chaos_support/slowdisk.rs`, `DelayedDisk::set_delay_ms` = `dmsetup suspend --nolockfs`,
+`reload`, `resume`). Both skip with a message where they cannot run
+(`ANIMUS_CHAOS_REQUIRE_FAKETIME=1` / `ANIMUS_CHAOS_REQUIRE_DMDELAY=1` fail instead; CI sets
+them). See `docs/chaos.md`. **Gotcha:** a leaked delayed disk is `sudo dmsetup ls`,
+`mount | grep animus-chaos`, `sudo losetup -a`; drop the cluster before the disks.
+
 ## `sim_cluster_split_relocation` (issue #1229)
 
 `sim_cluster_split_relocation.rs`: 6-node RF 3 `SimCluster`, auto-split, child moved

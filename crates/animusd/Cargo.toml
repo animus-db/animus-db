@@ -96,7 +96,8 @@ chaos = []
 # R-01 sub-track (a): multi-hour/day soak harness (docs/soak.md). Opt-in for
 # the same reason as `chaos`.
 # Run: `ANIMUS_SOAK_DURATION=15m cargo test -p animusd --features soak --test soak -- --nocapture`.
-soak = []
+# `tokio/process`: the kind backend drives `kubectl` (tests/soak_support/kind.rs).
+soak = ["tokio/process"]
 # ADR 0073 Phase 3 (P3-E, D10): the previous-release rolling-upgrade test
 # (`tests/upgrade_previous_release.rs`). Opt-in because it needs the reference
 # R-1 binary (`scripts/build-upgrade-from.sh`); with the feature on, a missing
