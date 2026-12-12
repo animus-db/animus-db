@@ -369,7 +369,7 @@ fn run_d_leader_crash_mid_registration_converges(seed: u64) {
     // driven by hand via `propose_meta` (which re-resolves the CURRENT
     // leader fresh on every call) so a crash can be injected between them.
     let new_id = nid(3);
-    let addr = new_id.to_string();
+    let addr = animus_node::sim_addr(&new_id);
     let addrs = NodeAddrs {
         internal: addr.clone(),
         client: addr.clone(),
