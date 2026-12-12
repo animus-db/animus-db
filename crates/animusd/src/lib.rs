@@ -24660,6 +24660,11 @@ mod sim_cluster_control_growth;
 #[cfg(test)]
 mod sim_cluster_cp_plane;
 
+/// Regression for issue #1431: `SimCluster` addresses carry a `:port`, so
+/// a not-leader refusal's `leader_hint` survives `parse_not_leader_refusal`.
+#[cfg(test)]
+mod sim_cluster_leader_hint;
+
 /// Regression for issue #994: a retry budget exhausted on a transient (not
 /// a genuine capacity) refusal — a split-cutover freeze, or an exhausted
 /// forward chase still citing a transient last hop — must report

@@ -45,7 +45,7 @@ pub use codec::{
 };
 pub use control_handle::{ControlHandle, RemoteControlClient};
 pub use sigv4_gate::sigv4_gate;
-pub use sim_relay::{RELAY_STREAM, SimRelayClient};
+pub use sim_relay::{RELAY_STREAM, SIM_ADDR_PORT, SimRelayClient, sim_addr};
 pub use wire::{
     ClientRequest, ClientResponse, KindWriteBatchItem, KindWriteItemReply, KindWriteOp, MREC_PROTO,
     MrecAnswer, MrecApplyRequest, MrecApplyResponse, MrecControl, MrecRecord, PendingKindWrite,

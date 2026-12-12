@@ -996,7 +996,7 @@ async fn claim_join_identity_via_relay<E: Env, R: RelayClient>(
             (0, Some(forced)) => forced.clone(),
             _ => NodeId::mint(env),
         };
-        let addr = candidate.to_string();
+        let addr = animus_node::sim_addr(&candidate);
         let addrs = NodeAddrs {
             internal: addr.clone(),
             client: addr.clone(),
@@ -2631,8 +2631,10 @@ impl SimCluster {
         // tables are simply "every node, by its own address" from the
         // start — no `route_sync_loop`/`intra_route_sync_loop` equivalent
         // is needed here.
-        let route: BTreeMap<NodeId, String> =
-            ids.iter().map(|id| (id.clone(), id.to_string())).collect();
+        let route: BTreeMap<NodeId, String> = ids
+            .iter()
+            .map(|id| (id.clone(), animus_node::sim_addr(id)))
+            .collect();
 
         // One private `MetricsHandle::recording()` sink per node (ADR 0061
         // rung H, C-08 PR 5 fix, a real latent bug this rung's own gate
@@ -3222,7 +3224,7 @@ impl SimCluster {
         let mut expected_active = BTreeSet::new();
         for n in 0..self.nodes as u64 {
             let id = nid(n);
-            let addr = id.to_string();
+            let addr = animus_node::sim_addr(&id);
             let role = self.roles[n as usize];
             let has_data = role.has_data();
             // ADR 0061 rung L, C-12 PR 3: the same 3-way role string
@@ -6636,7 +6638,7 @@ impl SimCluster {
         );
         let new_n = self.nodes as u64;
         let id = nid(new_n);
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
 
         // The CURRENT control quorum's own addresses — this fixture's
         // `SimRelayClient` addressing convention (`NodeId::to_string()`) is
@@ -6991,7 +6993,7 @@ impl SimCluster {
     pub(crate) fn grow_control(&mut self) -> u64 {
         let new_n = self.nodes as u64;
         let id = nid(new_n);
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
 
         // The CURRENT live control-bearing voter set — `self` is NOT in it
         // yet. This is both the fresh `RaftNode`'s own starting membership
@@ -7303,7 +7305,7 @@ impl SimCluster {
     pub(crate) fn grow_combined(&mut self) -> u64 {
         let new_n = self.nodes as u64;
         let id = nid(new_n);
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
 
         // The CURRENT live control-bearing voter set — `self` is NOT in it
         // yet. Both the fresh `RaftNode`'s own starting membership (a lone
@@ -8022,7 +8024,7 @@ impl SimCluster {
                 self.sim.seed()
             ),
         };
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
         let claim_addrs = NodeAddrs {
             internal: addr.clone(),
             client: addr.clone(),
@@ -8136,7 +8138,7 @@ impl SimCluster {
         discovered_intra_route: BTreeMap<NodeId, String>,
     ) -> u64 {
         let new_n = self.nodes as u64;
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
         let control_seed_addrs: Vec<String> = control_ids.iter().map(NodeId::to_string).collect();
 
         // Patch every EXISTING node's own route tables with the new node's
