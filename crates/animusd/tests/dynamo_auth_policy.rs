@@ -16,8 +16,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use animus_dynamo::sigv4::{self, SigV4Request};
-use animusd::config::NodeRole;
-use animusd::{ClusterConfig, DynamoAuthConfig, Node, RoleAddrs, StorageBackend};
+use animusd::{ClusterConfig, DynamoAuthConfig, Node, StorageBackend};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -40,40 +39,14 @@ const TEST_SERVICE: &str = "dynamodb";
 async fn bring_up(dir: &Path) -> (Node, ClusterConfig) {
     let mut credentials = BTreeMap::new();
     credentials.insert(BOOT_ACCESS_KEY.to_string(), BOOT_SECRET.to_string());
-    let mut last_err = None;
-    for attempt in 0..10 {
-        let addrs = support::free_addrs(6);
-        let config = ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: vec![RoleAddrs {
-                id: animusd::config::node_id(0),
-                role: NodeRole::Both,
-                internal: addrs[0],
-                client: addrs[1],
-                dynamo: addrs[2],
-                admin: addrs[3],
-                intra: addrs[4],
-                console: addrs[5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            }],
-            dynamo_auth: Some(DynamoAuthConfig {
-                credentials: credentials.clone(),
-            }),
-            cluster_settings: None,
-        };
-        match animusd::run_node_with(&config, 0, dir, StorageBackend::default()).await {
-            Ok(node) => return (node, config),
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
-            }
-        }
-    }
-    panic!("single node (auth policy) failed to start after 10 attempts: {last_err:?}");
+    support::start_single_node_with(
+        dir,
+        |config| config.dynamo_auth = Some(DynamoAuthConfig { credentials }),
+        |bound, config| async move {
+            animusd::run_bound_node_with(bound, &config, 0, StorageBackend::default()).await
+        },
+    )
+    .await
 }
 
 fn now_amz_date() -> String {
