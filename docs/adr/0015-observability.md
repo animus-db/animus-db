@@ -218,6 +218,44 @@ a JSON view, not a Prometheus endpoint. A SimCluster test
 exposition, `/admin/metrics` and `Metric::ALL` agree and that every metric name
 referenced in `docs/`, `website/` and `deploy/observability/` exists.
 
+## Amendment (2026-12-09) — request-latency histograms
+
+Production-readiness F-2 (`docs/production-readiness.md`) needed a p99 per op
+class, and the closed counter enum cannot express a bucketed, labelled series.
+`animus-env` gains `latency` (`crates/animus-env/src/latency.rs`): a
+`LatencyHistograms` array inside `MetricSink`, one fixed-bucket histogram per
+(`OpClass`, `OpStatus`) pair, recorded through `MetricsHandle::observe_latency`.
+
+* **Seam rules unchanged.** Recording is two relaxed atomic adds (no lock, no
+  allocation, no map). Nothing in the seam reads a clock: the caller measures a
+  `Duration` from two `env.now()` readings (`animusd::dynamo`'s
+  `LatencyProbe`), so under `SimEnv` the value is virtual time and a pure
+  function of the seed, and a no-op env costs nothing.
+* **Closed label sets.** `op_class` is `read_eventual`, `read_consistent`,
+  `write`, `query_scan`, `batch`, `transaction` or `other`; `status` is `ok`,
+  `throttled` or `error`. 21 series, always all exposed, so cardinality is
+  fixed (21 x 17 lines per node).
+* **Fixed buckets** (`le`, seconds): 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025,
+  0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, `+Inf`: a database's range from a cached
+  point read to a timed-out cross-group transaction. Changing them is a
+  scrape-visible break (the `le` set must stay stable to aggregate across
+  time), so add a new family rather than editing them.
+* **Export.** `GET /metrics` appends the family after the counters, typed
+  (`# TYPE dynamo_request_duration_seconds histogram`) with cumulative
+  `_bucket`, `_sum` (exact seconds rendered from integer nanoseconds, no float
+  formatting) and `_count`. `GET /admin/metrics` carries `request_latency`
+  (series with traffic, cumulative buckets, p50/p95/p99 interpolated like
+  `histogram_quantile`). The counters keep their untyped, unlabelled form.
+* **Measured** at `animusd::dynamo::execute_as` and its SimEnv-capable sibling
+  `execute_item_op_as` (and the Streams branches, as `other`): from entry to
+  the produced response, including decode failures (`other`/`error`). Requests
+  refused earlier in the listener (SigV4, the in-flight admission gate) never
+  reach it. A latency SLI selects `status="ok"`.
+* **Not a wire/format change**: node-local, exposition only; no cluster-version
+  gate (class L in ADR 0073's terms).
+* The exposition check (`metric_references_exist_in_exposition`) understands
+  the family and its `_bucket`/`_sum`/`_count` suffixes.
+
 ## Amendment (2026-10-02) — `SimEnv` records into a per-(simulator, node) sink
 
 The "`SimEnv` included (it does not override it)" statements above no longer

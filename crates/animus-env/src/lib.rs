@@ -104,6 +104,7 @@ pub use outbox::{MsgClass, OutFrame, OutboxLimits, PeerOutbox, PushReport};
 pub mod queued_bytes;
 pub use queued_bytes::{QueuedBytes, Reservation};
 
+pub mod latency;
 pub mod metrics;
 pub use metrics::{Metric, MetricSink, MetricSnapshot, MetricsHandle};
 

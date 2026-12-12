@@ -188,6 +188,7 @@ use animus_dynamo::{
 };
 #[cfg(feature = "server")]
 use animus_env::MaybeTlsStream;
+use animus_env::metrics::{OpClass, OpStatus};
 use animus_env::{Clock, Env, Metric, NodeId, Rng};
 use animus_node::host::RelayClient;
 use animus_tablet::{TOKEN_BYTES, TabletId, TabletState, partition_token};
@@ -762,7 +763,10 @@ pub(crate) async fn execute_routed_as(
     body: &[u8],
 ) -> (u16, String) {
     if target.starts_with(animus_dynamo::streams_wire::TARGET_PREFIX) {
-        crate::dynamo_streams::execute_as(ctx, principal, target, body).await
+        let start = ctx.env.now();
+        let out = crate::dynamo_streams::execute_as(ctx, principal, target, body).await;
+        record_streams_latency(ctx, start, out.0);
+        out
     } else {
         execute_as(ctx, principal, target, body).await
     }
@@ -781,17 +785,100 @@ pub(crate) async fn execute_as(
     target: &str,
     body: &[u8],
 ) -> (u16, String) {
-    match wire::decode_request(target, body) {
-        Ok(op) => match run_operation(ctx, principal, op).await {
-            Ok(body) => (200, body),
-            Err(err) => {
-                // ADR 0080 safety net: whatever path produced it, an overload
-                // refusal never leaves as a 500.
-                let err = map_overload(err);
-                (error_status(&err), err.to_json())
+    let start = ctx.env.now();
+    let mut probe = LatencyProbe::default();
+    let out = match wire::decode_request(target, body) {
+        Ok(op) => {
+            probe.class = classify_op(&op);
+            match run_operation(ctx, principal, op).await {
+                Ok(body) => (200, body),
+                Err(err) => {
+                    // ADR 0080 safety net: whatever path produced it, an overload
+                    // refusal never leaves as a 500.
+                    let err = map_overload(err);
+                    probe.code = Some(err.code);
+                    (error_status(&err), err.to_json())
+                }
             }
+        }
+        Err(err) => {
+            probe.code = Some(err.code);
+            (error_status(&err), err.to_json())
+        }
+    };
+    probe.record(ctx, start);
+    out
+}
+
+/// Streams requests land in `op_class="other"`; their error code is not
+/// threaded here, so the status is ok (HTTP 200) or error.
+fn record_streams_latency<E: Env, R: RelayClient>(
+    ctx: &ClientCtx<E, R>,
+    start: animus_env::Nanos,
+    http_status: u16,
+) {
+    ctx.exported_metrics().observe_latency(
+        OpClass::Other,
+        if http_status == 200 {
+            OpStatus::Ok
+        } else {
+            OpStatus::Error
         },
-        Err(err) => (error_status(&err), err.to_json()),
+        ctx.env.now().duration_since(start),
+    );
+}
+
+/// What a wire request turned out to be, for the request-latency histogram
+/// (ADR 0015's histogram amendment): its [`OpClass`] (known once decoded;
+/// `Other` for an undecodable request) and the DynamoDB error code it
+/// answered with (`None` = success).
+struct LatencyProbe {
+    class: OpClass,
+    code: Option<&'static str>,
+}
+
+impl Default for LatencyProbe {
+    fn default() -> Self {
+        Self {
+            class: OpClass::Other,
+            code: None,
+        }
+    }
+}
+
+impl LatencyProbe {
+    /// Record `env.now() - start` (virtual time under `SimEnv`) into the node's
+    /// exported sink. Two relaxed atomic adds; no clock besides `env.now()`.
+    fn record<E: Env, R: RelayClient>(&self, ctx: &ClientCtx<E, R>, start: animus_env::Nanos) {
+        ctx.exported_metrics().observe_latency(
+            self.class,
+            OpStatus::from_error_code(self.code),
+            ctx.env.now().duration_since(start),
+        );
+    }
+}
+
+/// The latency-SLO class of a decoded operation (`deploy/observability/
+/// README.md`'s table). Exhaustive over the data-plane operations; every
+/// DDL/catalog/backup/admin operation is `Other`.
+fn classify_op(op: &Operation) -> OpClass {
+    match op {
+        Operation::GetItem {
+            consistent_read: true,
+            ..
+        } => OpClass::ReadConsistent,
+        Operation::GetItem { .. } => OpClass::ReadEventual,
+        Operation::PutItem { .. } | Operation::UpdateItem { .. } | Operation::DeleteItem { .. } => {
+            OpClass::Write
+        }
+        Operation::Query { .. } | Operation::Scan { .. } => OpClass::QueryScan,
+        Operation::BatchGetItem { .. }
+        | Operation::BatchWriteItem { .. }
+        | Operation::BatchExecuteStatement { .. } => OpClass::Batch,
+        Operation::TransactWriteItems { .. }
+        | Operation::TransactGetItems { .. }
+        | Operation::ExecuteTransaction { .. } => OpClass::Transaction,
+        _ => OpClass::Other,
     }
 }
 
@@ -2173,15 +2260,33 @@ pub(crate) async fn execute_item_op_as<E: Env, R: RelayClient>(
     target: &str,
     body: &[u8],
 ) -> (u16, String) {
+    let start = ctx.env.now();
+    let mut probe = LatencyProbe::default();
+    let out = execute_item_op_probed(ctx, principal, target, body, &mut probe).await;
+    probe.record(ctx, start);
+    out
+}
+
+/// [`execute_item_op_as`]'s body; fills `probe` (class, error code) as it goes.
+async fn execute_item_op_probed<E: Env, R: RelayClient>(
+    ctx: &ClientCtx<E, R>,
+    principal: &Principal,
+    target: &str,
+    body: &[u8],
+    probe: &mut LatencyProbe,
+) -> (u16, String) {
     match wire::decode_request(target, body) {
         Ok(op) => {
+            probe.class = classify_op(&op);
             let meta = &metadata(ctx);
             if let Some(table) = op.table()
                 && let Err(err) = reject_internal_table(table, is_ddl_mutation(&op))
             {
+                probe.code = Some(err.code);
                 return (error_status(&err), err.to_json());
             }
             if let Err(err) = authz::authorize_op(ctx, principal, &op, meta) {
+                probe.code = Some(err.code);
                 return (error_status(&err), err.to_json());
             }
             // ADR 0061 rung D3 PR 2a/2b: the five base-table DDL operations
@@ -2212,11 +2317,15 @@ pub(crate) async fn execute_item_op_as<E: Env, R: RelayClient>(
                 Err(err) => {
                     // ADR 0080 safety net (see `execute_as`).
                     let err = map_overload(err);
+                    probe.code = Some(err.code);
                     (error_status(&err), err.to_json())
                 }
             }
         }
-        Err(err) => (error_status(&err), err.to_json()),
+        Err(err) => {
+            probe.code = Some(err.code);
+            (error_status(&err), err.to_json())
+        }
     }
 }
 
@@ -2256,7 +2365,10 @@ pub(crate) async fn execute_routed_as_generic<E: Env, R: RelayClient>(
     body: &[u8],
 ) -> (u16, String) {
     if target.starts_with(animus_dynamo::streams_wire::TARGET_PREFIX) {
-        crate::dynamo_streams::execute_streams_op_as(ctx, principal, target, body).await
+        let start = ctx.env.now();
+        let out = crate::dynamo_streams::execute_streams_op_as(ctx, principal, target, body).await;
+        record_streams_latency(ctx, start, out.0);
+        out
     } else {
         execute_item_op_as(ctx, principal, target, body).await
     }
