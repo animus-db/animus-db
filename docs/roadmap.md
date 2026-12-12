@@ -1874,7 +1874,7 @@ RPC; adds a request field, needs its own classification).
   - **(e) Operations runbook (independent; M).** `docs/runbook/`: node
     replace and decommission (ADR 0032 drain), control-plane quorum
     loss and the unsafe-recovery procedure (tool built for the control plane:
-    `animusd recover-control`, ADR 0077; tablet groups are phase 2), backup/restore and PITR drill (ADR 0059),
+    `animusd recover-control`, ADR 0077; tablet groups: `animus admin tablet-force-new-config`, ADR 0077 phase 2, issue #1273), backup/restore and PITR drill (ADR 0059),
     cert rotation (ADR 0064 section on restart-time `TlsConfig::load()`),
     encryption key rotation (ADR 0069), upgrade procedure per ADR 0073
     (whole-cluster and rolling, C-16 Phase 3 done), capacity planning

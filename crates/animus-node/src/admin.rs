@@ -60,6 +60,7 @@ pub async fn dispatch<H: AdminHost + ?Sized>(
         ("POST", "/admin/storage/flush") => host.action_flush(body).await,
         ("POST", "/admin/storage/compact") => host.action_compact(body).await,
         ("POST", "/admin/raftkv/reconfigure") => host.action_reconfigure(body).await,
+        ("POST", "/admin/tablet/force-new-config") => host.action_force_tablet_config(body).await,
         ("POST", "/admin/drain") => host.action_drain(body).await,
         ("POST", "/admin/member/add") => host.action_add_member(body).await,
         ("POST", "/admin/member/remove") => host.action_remove_member(body).await,
@@ -237,6 +238,9 @@ mod tests {
             unreachable!()
         }
         async fn action_reconfigure(&self, _body: &[u8]) -> (u16, Value) {
+            unreachable!()
+        }
+        async fn action_force_tablet_config(&self, _body: &[u8]) -> (u16, Value) {
             unreachable!()
         }
         async fn action_drain(&self, _body: &[u8]) -> (u16, Value) {

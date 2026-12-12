@@ -46,7 +46,7 @@ the next write or message and admin reads never wake it.
 | A replica's node is `Down`, majority alive | wait or fix the node ([node-down.md](node-down.md)). Repair re-plans after 5 s `Down` if there is a spare `Active` node. |
 | `forming` for minutes with all nodes alive | check each hosting node's `/admin/raftkv` for the group; `refused_as_voter` true means a wiped replica ([replica-health.md](replica-health.md)); otherwise a stuck host reconcile: restart the node that does not host it. |
 | `quorum-lost`, the missing nodes can return | bring them back with data ([node-down.md](node-down.md)). The group recovers by itself; no data is lost if a majority of the *last committed* replicas returns. |
-| `quorum-lost`, a majority is permanently gone | **no tool recovers it.** `POST /admin/raftkv/reconfigure` needs the group's leader (a majority); there is no force or unsafe variant. Restore the table from a backup or PITR into a new table ([backup-restore-pitr.md](backup-restore-pitr.md)) and repoint clients; data written after the last backup/PITR point is lost. |
+| `quorum-lost`, a majority is permanently gone | `POST /admin/raftkv/reconfigure` needs the group's leader (a majority) and has no force variant. The data-losing, acknowledged **force-new-configuration** recovery makes the surviving replica with the highest log the sole voter and lets repair re-grow it: [tablet-quorum-loss.md](tablet-quorum-loss.md) (ADR 0077 phase 2). The alternative is restoring the table from a backup or PITR into a new table ([backup-restore-pitr.md](backup-restore-pitr.md)) and repointing clients; data written after the last backup/PITR point is lost. |
 | Leader exists but writes still fail | check disk on the leader node ([disk-full.md](disk-full.md)); `cp_proposals_rejected_not_leader` and `cp_read_barriers_timed_out` on `GET /metrics`. |
 | Hot tablet (throttling) | [overload-and-throttling.md](overload-and-throttling.md); `POST /admin/tablet/split {"tablet":<id>,"split_key":"<key>"}` (CLI `split`) splits it. |
 
@@ -67,5 +67,6 @@ alerts clear.
 Endpoints and the status ladder were checked against `admin.rs` and
 `dashboard_core.js`; `/admin/raftkv`, `/admin/status`, `/admin/health` output
 was inspected on a local dev cluster. Majority loss of a data tablet is covered
-by the simulation corpora (restart, partition, leader kill) but this procedure was not
+by the simulation corpora (restart, partition, leader kill) and its permanent form by the
+force-new-configuration corpus ([tablet-quorum-loss.md](tablet-quorum-loss.md)); this procedure was not
 drilled on a real cluster.

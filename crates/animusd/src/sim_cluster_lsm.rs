@@ -233,6 +233,20 @@ pub(crate) enum SimReconciler {
 }
 
 impl SimReconciler {
+    /// ADR 0077 phase 2: answer one tablet-recovery request on its own reply
+    /// channel (see `Reconciler::force_new_configuration`).
+    pub(crate) async fn force_new_configuration(
+        &mut self,
+        view: &animus_cp_data::host::MetadataView,
+        req: animus_cp_data::host::TabletRecoveryRequest,
+    ) {
+        let result = match self {
+            SimReconciler::Mem(r) => r.force_new_configuration(view, &req.args).await,
+            SimReconciler::Lsm(r) => r.force_new_configuration(view, &req.args).await,
+        };
+        let _ = req.reply.send(result);
+    }
+
     pub(crate) fn enable_quiescence(&mut self, after: Duration) {
         match self {
             SimReconciler::Mem(r) => r.enable_quiescence(after),

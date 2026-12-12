@@ -16,10 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use animusd::config::NodeRole;
-use animusd::{
-    ClusterConfig, Node, RoleAddrs, SegmentStoreConfig, StorageBackend, StreamSealKnobs,
-};
+use animusd::{ClusterConfig, Node, SegmentStoreConfig, StorageBackend, StreamSealKnobs};
 use tokio::time::{sleep, timeout};
 
 mod support;
@@ -35,8 +32,8 @@ const TEST_SEAL_KNOBS: StreamSealKnobs = StreamSealKnobs {
     pitr_retention: Duration::from_secs(35 * 24 * 60 * 60),
 };
 
-/// Bring up a single node with [`TEST_SEAL_KNOBS`], retrying the port-TOCTOU
-/// race exactly like `support::start_single_node` does.
+/// Bring up a single node with [`TEST_SEAL_KNOBS`], bind-and-hold (no retry
+/// loop), exactly like `support::start_single_node`.
 async fn start_single_node_fast_seal(dir: &Path) -> (Node, ClusterConfig) {
     start_single_node_with_knobs(dir, TEST_SEAL_KNOBS).await
 }
@@ -46,49 +43,26 @@ async fn start_single_node_fast_seal(dir: &Path) -> (Node, ClusterConfig) {
 /// eagerly the periodic size-triggered seal arm (`INDEX_DRAIN_INTERVAL`,
 /// 200ms) fires, e.g. issue #572's dueling-seal race regression.
 async fn start_single_node_with_knobs(dir: &Path, knobs: StreamSealKnobs) -> (Node, ClusterConfig) {
-    let mut last_err = None;
-    for attempt in 0..10 {
-        let addrs = support::free_addrs(6);
-        let config = ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: vec![RoleAddrs {
-                id: animusd::config::node_id(0),
-                role: NodeRole::Both,
-                internal: addrs[0],
-                client: addrs[1],
-                dynamo: addrs[2],
-                admin: addrs[3],
-                intra: addrs[4],
-                console: addrs[5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            }],
-            dynamo_auth: None,
-            cluster_settings: None,
-        };
-        match animusd::run_node_with_streams(
-            &config,
-            0,
-            dir,
-            StorageBackend::default(),
-            Duration::from_secs(600),
-            knobs,
-            SegmentStoreConfig::default(),
-            animusd::DEFAULT_STREAM_RETENTION,
-        )
-        .await
-        {
-            Ok(node) => return (node, config),
-            Err(e) => {
-                last_err = Some(e);
-                sleep(Duration::from_millis(50 * (attempt + 1))).await;
-            }
-        }
-    }
-    panic!("single node (fast seal) failed to start after 10 attempts: {last_err:?}");
+    support::start_single_node_with(
+        dir,
+        |_| {},
+        |bound, config| async move {
+            animusd::run_bound_node_with_streams_quiesce_and_backup_store(
+                bound,
+                &config,
+                0,
+                StorageBackend::default(),
+                Duration::from_secs(600),
+                knobs,
+                SegmentStoreConfig::default(),
+                animusd::DEFAULT_STREAM_RETENTION,
+                Duration::ZERO,
+                animusd::BackupStoreConfig::default(),
+            )
+            .await
+        },
+    )
+    .await
 }
 
 async fn create_base_table(addr: SocketAddr, table: &str) {

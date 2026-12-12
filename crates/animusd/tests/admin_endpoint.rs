@@ -56,67 +56,46 @@ async fn bring_up_with_streams(
     n: usize,
     dir: &std::path::Path,
 ) -> (Vec<Node>, animusd::ClusterConfig) {
-    for attempt in 0..16 {
-        let addrs = support::free_addrs(n * 6);
-        let nodes_cfg: Vec<animusd::RoleAddrs> = (0..n)
-            .map(|i| animusd::RoleAddrs {
-                id: animusd::config::node_id(i),
-                role: animusd::config::NodeRole::Both,
-                internal: addrs[6 * i],
-                client: addrs[6 * i + 1],
-                dynamo: addrs[6 * i + 2],
-                admin: addrs[6 * i + 3],
-                intra: addrs[6 * i + 4],
-                console: addrs[6 * i + 5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            })
-            .collect();
-        let config = animusd::ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: nodes_cfg,
-            dynamo_auth: None,
-            cluster_settings: None,
-        };
-        let mut nodes = Vec::new();
-        let mut failed = false;
-        for i in 0..n {
-            match animusd::run_node_with_streams(
-                &config,
-                i,
-                dir.join(format!("node-{attempt}-{i}")),
-                animusd::StorageBackend::default(),
-                animus_control::node::DEFAULT_ORPHAN_SWEEP_AFTER,
-                animusd::StreamSealKnobs {
-                    seal_bytes: 1,
-                    seal_age: Duration::from_secs(3600),
-                    pitr_seal_age: Duration::from_secs(3600),
-                    ..Default::default()
-                },
-                animusd::SegmentStoreConfig::default(),
-                Duration::from_secs(600),
-            )
-            .await
-            {
-                Ok(node) => nodes.push(node),
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
+    bring_up_with_streams_and_store(n, dir, animusd::SegmentStoreConfig::default()).await
+}
+
+/// [`bring_up_with_streams`]'s bind-and-hold bring-up (no retry loop; issue
+/// #1433) with an explicit segment store.
+async fn bring_up_with_streams_and_store(
+    n: usize,
+    dir: &std::path::Path,
+    segment_store: animusd::SegmentStoreConfig,
+) -> (Vec<Node>, animusd::ClusterConfig) {
+    support::bring_up_deadline_with_start(
+        n,
+        dir,
+        support::JOIN_DEADLINE,
+        |_| {},
+        |bound, config, i| {
+            let segment_store = segment_store.clone();
+            async move {
+                animusd::run_bound_node_with_streams_quiesce_and_backup_store(
+                    bound,
+                    &config,
+                    i,
+                    animusd::StorageBackend::default(),
+                    animus_control::node::DEFAULT_ORPHAN_SWEEP_AFTER,
+                    animusd::StreamSealKnobs {
+                        seal_bytes: 1,
+                        seal_age: Duration::from_secs(3600),
+                        pitr_seal_age: Duration::from_secs(3600),
+                        ..Default::default()
+                    },
+                    segment_store,
+                    Duration::from_secs(600),
+                    Duration::ZERO,
+                    animusd::BackupStoreConfig::default(),
+                )
+                .await
             }
-        }
-        if !failed {
-            return (nodes, config);
-        }
-        for node in &nodes {
-            node.shutdown_graceful().await;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!("could not bring up cluster after retries (ports kept getting stolen)");
+        },
+    )
+    .await
 }
 
 /// Like [`bring_up_with_streams`], but pins an explicit `fs:PATH`
@@ -131,69 +110,12 @@ async fn bring_up_with_fs_segment_store(
     dir: &std::path::Path,
     segment_store_dir: &std::path::Path,
 ) -> (Vec<Node>, animusd::ClusterConfig) {
-    for attempt in 0..16 {
-        let addrs = support::free_addrs(n * 6);
-        let nodes_cfg: Vec<animusd::RoleAddrs> = (0..n)
-            .map(|i| animusd::RoleAddrs {
-                id: animusd::config::node_id(i),
-                role: animusd::config::NodeRole::Both,
-                internal: addrs[6 * i],
-                client: addrs[6 * i + 1],
-                dynamo: addrs[6 * i + 2],
-                admin: addrs[6 * i + 3],
-                intra: addrs[6 * i + 4],
-                console: addrs[6 * i + 5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            })
-            .collect();
-        let config = animusd::ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: nodes_cfg,
-            dynamo_auth: None,
-            cluster_settings: None,
-        };
-        let mut nodes = Vec::new();
-        let mut failed = false;
-        for i in 0..n {
-            match animusd::run_node_with_streams(
-                &config,
-                i,
-                dir.join(format!("node-{attempt}-{i}")),
-                animusd::StorageBackend::default(),
-                animus_control::node::DEFAULT_ORPHAN_SWEEP_AFTER,
-                animusd::StreamSealKnobs {
-                    seal_bytes: 1,
-                    seal_age: Duration::from_secs(3600),
-                    pitr_seal_age: Duration::from_secs(3600),
-                    ..Default::default()
-                },
-                animusd::SegmentStoreConfig::Fs(
-                    segment_store_dir.join(format!("attempt-{attempt}")),
-                ),
-                Duration::from_secs(600),
-            )
-            .await
-            {
-                Ok(node) => nodes.push(node),
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        if !failed {
-            return (nodes, config);
-        }
-        for node in &nodes {
-            node.shutdown_graceful().await;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!("could not bring up cluster after retries (ports kept getting stolen)");
+    bring_up_with_streams_and_store(
+        n,
+        dir,
+        animusd::SegmentStoreConfig::Fs(segment_store_dir.to_path_buf()),
+    )
+    .await
 }
 
 /// One HTTP/1.0 request to the admin endpoint; returns `(status, parsed JSON)`.
@@ -1449,42 +1371,11 @@ async fn admin_segment_store_reports_null_shards_for_the_fs_kind() {
 /// **genuinely leaderless** node: with fewer than a quorum of voters ever
 /// up, `0`'s control Raft can never win an election, so `leader_within`
 /// stays `None` forever, same shape as [`bring_up`] otherwise (six ports
-/// per config entry, `Both` role, retried against the same port-TOCTOU
-/// window). Used by
+/// per config entry, `Both` role, bound and held, no retry loop). Used by
 /// `admin_live_is_200_while_a_genuinely_leaderless_admin_health_is_503`
 /// below (issue #710).
 async fn bring_up_lone_voter_of(n: usize, dir: &std::path::Path) -> Node {
-    for attempt in 0..16 {
-        let addrs = support::free_addrs(n * 6);
-        let nodes_cfg: Vec<animusd::RoleAddrs> = (0..n)
-            .map(|i| animusd::RoleAddrs {
-                id: animusd::config::node_id(i),
-                role: animusd::config::NodeRole::Both,
-                internal: addrs[6 * i],
-                client: addrs[6 * i + 1],
-                dynamo: addrs[6 * i + 2],
-                admin: addrs[6 * i + 3],
-                intra: addrs[6 * i + 4],
-                console: addrs[6 * i + 5],
-                advertise_host: None,
-                tls: None,
-                encryption_key_path: None,
-                labels: Default::default(),
-                overload: None,
-            })
-            .collect();
-        let config = animusd::ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: nodes_cfg,
-            dynamo_auth: None,
-            cluster_settings: None,
-        };
-        match animusd::run_node(&config, 0, dir.join(format!("lone-{attempt}-0"))).await {
-            Ok(node) => return node,
-            Err(_) => sleep(Duration::from_millis(50)).await,
-        }
-    }
-    panic!("could not bring up lone-voter node after retries (ports kept getting stolen)");
+    support::bring_up_lone_voter_deadline(n, dir, support::JOIN_DEADLINE).await
 }
 
 /// Issue #710 regression: `/admin/live` must answer `200` on a node whose

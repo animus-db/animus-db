@@ -356,6 +356,11 @@ pub trait AdminHost: Send + Sync {
     async fn action_compact(&self, body: &[u8]) -> (u16, Value);
     /// `POST /admin/raftkv/reconfigure`.
     async fn action_reconfigure(&self, body: &[u8]) -> (u16, Value);
+    /// `POST /admin/tablet/force-new-config` (ADR 0077 phase 2, issue #1273)
+    /// -- force-new-configuration recovery of one tablet group that lost its
+    /// voter majority, on the surviving replica's own node. Without the
+    /// explicit acknowledgement it is a read-only plan.
+    async fn action_force_tablet_config(&self, body: &[u8]) -> (u16, Value);
     /// `POST /admin/drain`.
     async fn action_drain(&self, body: &[u8]) -> (u16, Value);
     /// `POST /admin/member/add`.

@@ -8350,6 +8350,11 @@ impl BoundDataNode {
         self
     }
 
+    /// The data-plane internal (Raft) listen address.
+    pub fn internal_addr(&self) -> SocketAddr {
+        self.internal_addr
+    }
+
     /// The address clients connect to.
     pub fn client_addr(&self) -> SocketAddr {
         self.client_addr
@@ -9153,6 +9158,11 @@ pub struct ClusterEdgeState<E: Env = DefaultEnv> {
     /// `hosting_ramp`). Lives here for the same zero-fan-out reason as
     /// `version`.
     hosting_ramp: animus_cp_data::host::HostingRampGauge,
+    /// The sender into this node's reconciler loop's tablet-recovery mailbox
+    /// (ADR 0077 phase 2, issue #1273): the admin action asks the loop that
+    /// owns the `Reconciler` to force-new-configuration recover one group.
+    /// `None` until the loop installs it (a control-only node never does).
+    tablet_recovery: Arc<Mutex<Option<animus_cp_data::host::TabletRecoveryTx>>>,
 }
 
 impl<E: Env> Default for ClusterEdgeState<E> {
@@ -9172,6 +9182,50 @@ impl<E: Env> ClusterEdgeState<E> {
             version: version_wiring::VersionState::default(),
             in_doubt_first_seen: Arc::new(Mutex::new(BTreeMap::new())),
             hosting_ramp: animus_cp_data::host::HostingRampGauge::default(),
+            tablet_recovery: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Install this node's tablet-recovery mailbox sender (called once where
+    /// the reconciler loop is assembled) and return the receiver half the
+    /// loop must drain.
+    pub(crate) fn install_tablet_recovery(&self) -> animus_cp_data::host::TabletRecoveryRx {
+        let (tx, rx) = animus_cp_data::host::tablet_recovery_channel();
+        *self
+            .tablet_recovery
+            .lock()
+            .expect("tablet_recovery poisoned") = Some(tx);
+        rx
+    }
+
+    /// Ask this node's reconciler loop to plan or apply a force-new-
+    /// configuration recovery of one tablet group (ADR 0077 phase 2).
+    /// `Err` is a refusal or a failure, already human-readable.
+    pub(crate) async fn request_tablet_recovery(
+        &self,
+        env: &E,
+        args: animus_cp_data::host::TabletRecoveryRequestArgs,
+    ) -> Result<animus_cp_data::host::TabletRecoveryReport, String> {
+        let tx = self
+            .tablet_recovery
+            .lock()
+            .expect("tablet_recovery poisoned")
+            .clone()
+            .ok_or_else(|| "this node runs no tablet host (no data role)".to_string())?;
+        let (reply, rx) = futures::channel::oneshot::channel();
+        tx.unbounded_send(animus_cp_data::host::TabletRecoveryRequest { args, reply })
+            .map_err(|_| "this node's tablet host is not running".to_string())?;
+        // The recovery waits for the group to stop (up to the reclaim stop
+        // timeout) and fsyncs; give it that and some margin.
+        let limit = animus_cp_data::host::RECLAIM_STOP_TIMEOUT + Duration::from_secs(20);
+        match futures::future::select(rx, Box::pin(env.sleep(limit))).await {
+            futures::future::Either::Left((Ok(result), _)) => result,
+            futures::future::Either::Left((Err(_), _)) => {
+                Err("the tablet host dropped the recovery request".to_string())
+            }
+            futures::future::Either::Right(_) => Err(format!(
+                "the tablet host did not answer within {limit:?}; the recovery may still be running"
+            )),
         }
     }
 
@@ -14781,6 +14835,20 @@ impl CpReconciler {
             CpReconciler::Mem(r) => r.fork_wake().await,
         }
     }
+
+    /// ADR 0077 phase 2 — see [`Reconciler::force_new_configuration`]'s doc;
+    /// answers the request on its own reply channel.
+    async fn force_new_configuration(
+        &mut self,
+        view: &MetadataView,
+        req: animus_cp_data::host::TabletRecoveryRequest,
+    ) {
+        let result = match self {
+            CpReconciler::Lsm(r) => r.force_new_configuration(view, &req.args).await,
+            CpReconciler::Mem(r) => r.force_new_configuration(view, &req.args).await,
+        };
+        let _ = req.reply.send(result);
+    }
 }
 
 /// How often [`tablet_host_reconciler_loop`] falls back to a plain poll when
@@ -14893,6 +14961,8 @@ const INPLACE_SPLIT_RECONCILE_INTERVAL: Duration = Duration::from_millis(50);
 /// release a data-only node's reconciler, ever.
 #[cfg(feature = "server")]
 async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconciler) {
+    // ADR 0077 phase 2: the mailbox the admin action reaches this loop by.
+    let mut recovery_rx = ctx.edge.install_tablet_recovery();
     let watch = ctx.control.metadata_watch();
     let mut last_seen = watch.latest();
     // ADR 0058 Train 2 rung 3 residue: whether the LAST snapshot this loop
@@ -14916,9 +14986,11 @@ async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconcile
         if let Some(wake) = reconciler.next_wake() {
             fallback = fallback.min(wake);
         }
+        let mut recovery_request = None;
         tokio::select! {
             _ = watch.changed(last_seen) => {}
             _ = tokio::time::sleep(fallback) => {}
+            req = futures::StreamExt::next(&mut recovery_rx) => { recovery_request = req; }
             // ADR 0058 Train 2 rung 4 layer 1: wake the instant ANY hosted
             // tablet's own apply task observes a local `SplitTablet` fork,
             // instead of waiting out this loop's own next scheduled tick
@@ -14967,6 +15039,9 @@ async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconcile
             regions,
             preferred_leader,
         };
+        if let Some(req) = recovery_request {
+            reconciler.force_new_configuration(&view, req).await;
+        }
         reconciler.tick(&view).await;
     }
 }
@@ -18292,6 +18367,53 @@ pub async fn run_bound_node_with(
     .await
 }
 
+/// Like [`run_node_with_streams_and_pitr_snapshot_cadence`], but for an
+/// already-[`Node::bind`]-bound node (the bound-node dual). Test-support
+/// surface for `tests/dynamo_pitr_restore.rs`' bind-and-hold bring-up
+/// (issue #1433).
+///
+/// # Errors
+/// As [`run_node_with`].
+#[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bound_node_with_streams_and_pitr_snapshot_cadence(
+    bound: BoundNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    orphan_sweep_after: Duration,
+    stream_seal_knobs: StreamSealKnobs,
+    segment_store_config: SegmentStoreConfig,
+    stream_retention: Duration,
+    pitr_snapshot_cadence: Duration,
+) -> std::io::Result<Node> {
+    start_bound_node_with_streams_quiesce_and_ttl_sweep_interval(
+        bound,
+        config,
+        index,
+        backend,
+        orphan_sweep_after,
+        stream_seal_knobs,
+        segment_store_config,
+        stream_retention,
+        Duration::ZERO,
+        false,
+        None,
+        None,
+        None,
+        ttl_reaper::DEFAULT_TTL_SWEEP_INTERVAL,
+        BackupStoreConfig::default(),
+        pitr_snapshot_cadence,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
 /// Like [`run_node_with_streams_quiesce_and_backup_store`], but for an
 /// already-[`Node::bind`]-bound node (the bound-node dual, as
 /// [`run_bound_node_with`] is of [`run_node_with`]). Every knob this wrapper
@@ -18509,8 +18631,68 @@ pub async fn run_node_control_with_stores(
     // See `run_node_with_streams_quiesce_and_ttl_sweep_interval`'s matching
     // comment: the node's own identity must be `addrs.id`, not the unrelated
     // `config::node_id(index)` minting convention.
-    let bound = Node::bind_control(addrs.id.clone(), addrs, dir)
-        .await?
+    let bound = Node::bind_control(addrs.id.clone(), addrs, dir).await?;
+    run_bound_node_control_with_stores(
+        bound,
+        config,
+        index,
+        backend,
+        orphan_sweep_after,
+        segment_store_config,
+        backup_store_config,
+        stream_retention,
+        pitr_retention,
+    )
+    .await
+}
+
+/// Start an already-[`Node::bind_control`]-bound control-only node `index`
+/// of `config` with the default stores and retention: the bound-node dual
+/// of [`run_node_control`], for a test that binds every node (holding its
+/// listeners) before it assembles `config` from the bound addresses.
+///
+/// # Errors
+/// As [`run_node_control`].
+#[cfg(feature = "server")]
+pub async fn run_bound_node_control(
+    bound: BoundControlNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+) -> std::io::Result<Node> {
+    run_bound_node_control_with_stores(
+        bound,
+        config,
+        index,
+        backend,
+        DEFAULT_ORPHAN_SWEEP_AFTER,
+        SegmentStoreConfig::default(),
+        BackupStoreConfig::default(),
+        DEFAULT_STREAM_RETENTION,
+        pitr_janitor::DEFAULT_PITR_RETENTION,
+    )
+    .await
+}
+
+/// [`run_node_control_with_stores`] over an already-bound node (its
+/// innermost layer): applies `config`'s settings to `bound` and starts it.
+///
+/// # Errors
+/// As [`run_node_control`].
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "server")]
+pub async fn run_bound_node_control_with_stores(
+    bound: BoundControlNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    orphan_sweep_after: Duration,
+    segment_store_config: SegmentStoreConfig,
+    backup_store_config: BackupStoreConfig,
+    stream_retention: Duration,
+    pitr_retention: Duration,
+) -> std::io::Result<Node> {
+    let bound = bound
         .with_max_region_rtt(config.max_region_rtt())
         .with_repair_pacing(config.repair_pacing())
         .with_mrec(
@@ -18697,8 +18879,90 @@ pub async fn run_node_data_with_cluster_settings(
     // See `run_node_with_streams_quiesce_and_ttl_sweep_interval`'s matching
     // comment: the node's own identity must be `addrs.id`, not the unrelated
     // `config::node_id(index)` minting convention.
-    let bound = Node::bind_data(addrs.id.clone(), addrs, dir)
-        .await?
+    let bound = Node::bind_data(addrs.id.clone(), addrs, dir).await?;
+    run_bound_node_data_with_cluster_settings(
+        bound,
+        config,
+        index,
+        backend,
+        auto_split_bytes,
+        auto_split_change_rate,
+        auto_split_ops_rate,
+        quiesce_after,
+        heartbeat_batch,
+        stream_seal_knobs,
+        segment_store_config,
+        throttle_read_units,
+        throttle_write_units,
+        tablet_max_read_units,
+        tablet_max_write_units,
+        shared_wal,
+    )
+    .await
+}
+
+/// Start an already-[`Node::bind_data`]-bound data-only node `index` of
+/// `config` with [`run_node_data`]'s defaults: the bound-node dual of
+/// [`run_node_data`], for a test that binds every node (holding its
+/// listeners) before it assembles `config` from the bound addresses.
+///
+/// # Errors
+/// As [`run_node_data`].
+#[cfg(feature = "server")]
+pub async fn run_bound_node_data(
+    bound: BoundDataNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+) -> std::io::Result<Node> {
+    run_bound_node_data_with_cluster_settings(
+        bound,
+        config,
+        index,
+        backend,
+        None,
+        None,
+        None,
+        Duration::ZERO,
+        false,
+        StreamSealKnobs::default(),
+        SegmentStoreConfig::default(),
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
+/// [`run_node_data_with_cluster_settings`] over an already-bound node (its
+/// innermost layer).
+///
+/// # Errors
+/// As [`run_node_data`].
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "server")]
+pub async fn run_bound_node_data_with_cluster_settings(
+    bound: BoundDataNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    auto_split_bytes: Option<u64>,
+    auto_split_change_rate: Option<u64>,
+    auto_split_ops_rate: Option<u64>,
+    quiesce_after: Duration,
+    heartbeat_batch: bool,
+    stream_seal_knobs: StreamSealKnobs,
+    segment_store_config: SegmentStoreConfig,
+    throttle_read_units: Option<u64>,
+    throttle_write_units: Option<u64>,
+    tablet_max_read_units: Option<u64>,
+    tablet_max_write_units: Option<u64>,
+    shared_wal: bool,
+) -> std::io::Result<Node> {
+    let control_ids = config.control_ids();
+    let bound = bound
         .with_max_region_rtt(config.max_region_rtt())
         .with_campaign_max_inflight(config.campaign_max_inflight())
         .with_lag_stretch_max_x(config.lag_stretch_max_x())
@@ -23523,6 +23787,11 @@ mod sim_cluster_seal_races;
 /// its pre-split rows (`SimCluster`).
 #[cfg(test)]
 mod sim_cluster_split_relocation;
+/// ADR 0077 phase 2 (issue #1273): force-new-configuration recovery of a
+/// tablet group that lost its voter majority (`SimCluster`, LSM). Knob
+/// `ANIMUS_TABLET_RECOVERY_SEEDS`.
+#[cfg(test)]
+mod sim_cluster_tablet_recovery;
 /// ADR 0065's own `SimEnv`-driven, virtual-time-only throttle-enforcement
 /// coverage, over the real `SimCluster` fixture — a sibling of
 /// `sim_cluster_corpus`, for the identical reason (needs `SimCluster`'s own
