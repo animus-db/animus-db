@@ -257,6 +257,14 @@ the production implementation; the deterministic implementation lives in
   `MetricSnapshot` text export. The enum is **append-only**: add new variants
   *after* the existing ones (and a matching row in `Metric::ALL`) so slots and
   the export order stay stable and the snapshot remains byte-reproducible.
+- `latency.rs` — request-latency histograms (ADR 0015's 2026-12-09
+  amendment): `LatencyHistograms` (one fixed-bucket histogram per `OpClass` x
+  `OpStatus`, relaxed atomics) lives inside `MetricSink`, recorded via
+  `MetricsHandle::observe_latency(class, status, Duration)` — the **caller**
+  measures the `Duration` from `env.now()`; nothing here reads a clock. The
+  bucket bounds and `le` labels are a stable scrape surface; do not edit them.
+  A new `OpClass`/`OpStatus` variant needs `ALL`, `label`, the README table in
+  `deploy/observability/` and the line-count assertion in the unit test.
 
 ## What's non-obvious
 
