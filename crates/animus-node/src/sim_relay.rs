@@ -45,8 +45,10 @@
 //! only address is its [`NodeId`], which is itself fundamentally a string
 //! (`NodeId::as_str`/`Display` round-trip through
 //! [`NodeId::new_unchecked`]). So under this implementor, **`addr` is
-//! exactly `NodeId::to_string()`** — no separate `String -> NodeId` lookup
-//! table, no parsing that can fail. A test or fixture that wants a route
+//! [`sim_addr`]`(id)` = `"<id>:1"`** (issue #1431: the `:port` keeps the sim
+//! on production's `host:port` shape, so not-leader hints are followed); the
+//! port is stripped again on dial, a bare `NodeId::to_string()` still works,
+//! and there is no lookup table and no parsing that can fail. A test or fixture that wants a route
 //! table entry pointing at a sim node writes `id.to_string()` as the
 //! address, precisely the same way `animusd`'s real `client_route`/
 //! `intra_route` maps hold a real socket address string — `SimCluster`
@@ -470,6 +472,29 @@ async fn serve_loop<E: Env>(
     }
 }
 
+/// The sim's dial address for `id`: `"<id>:<SIM_ADDR_PORT>"`. Carrying a
+/// `:port` makes a `SimCluster` address pass the same `host:port` shape check
+/// production's not-leader hint parser applies
+/// (`topology::parse_not_leader_refusal`), so a hinted retry is exercised in
+/// the sim exactly as in production (issue #1431). [`SimRelayClient::relay`]
+/// strips the port again.
+pub fn sim_addr(id: &NodeId) -> String {
+    format!("{id}:{SIM_ADDR_PORT}")
+}
+
+/// The fixed, meaningless port of every [`sim_addr`].
+pub const SIM_ADDR_PORT: u16 = 1;
+
+/// Inverse of [`sim_addr`]; a bare node id (no `:port`) passes through.
+fn sim_addr_node(addr: &str) -> String {
+    match addr.rsplit_once(':') {
+        Some((id, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            id.to_owned()
+        }
+        _ => addr.to_owned(),
+    }
+}
+
 #[async_trait]
 impl<E: Env> RelayClient for SimRelayClient<E> {
     /// See the module doc's "Address convention": `addr` is parsed as
@@ -490,7 +515,7 @@ impl<E: Env> RelayClient for SimRelayClient<E> {
         request: &ClientRequest,
         timeout: Duration,
     ) -> ClientResponse {
-        let target = NodeId::new_unchecked(addr);
+        let target = NodeId::new_unchecked(sim_addr_node(&addr));
         let req_id = next_req_id(&self.pending);
         register_pending(&self.pending, req_id);
         let payload = encode(&RelayWire::Request {
