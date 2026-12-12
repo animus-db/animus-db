@@ -8350,6 +8350,11 @@ impl BoundDataNode {
         self
     }
 
+    /// The data-plane internal (Raft) listen address.
+    pub fn internal_addr(&self) -> SocketAddr {
+        self.internal_addr
+    }
+
     /// The address clients connect to.
     pub fn client_addr(&self) -> SocketAddr {
         self.client_addr
@@ -18292,6 +18297,53 @@ pub async fn run_bound_node_with(
     .await
 }
 
+/// Like [`run_node_with_streams_and_pitr_snapshot_cadence`], but for an
+/// already-[`Node::bind`]-bound node (the bound-node dual). Test-support
+/// surface for `tests/dynamo_pitr_restore.rs`' bind-and-hold bring-up
+/// (issue #1433).
+///
+/// # Errors
+/// As [`run_node_with`].
+#[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bound_node_with_streams_and_pitr_snapshot_cadence(
+    bound: BoundNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    orphan_sweep_after: Duration,
+    stream_seal_knobs: StreamSealKnobs,
+    segment_store_config: SegmentStoreConfig,
+    stream_retention: Duration,
+    pitr_snapshot_cadence: Duration,
+) -> std::io::Result<Node> {
+    start_bound_node_with_streams_quiesce_and_ttl_sweep_interval(
+        bound,
+        config,
+        index,
+        backend,
+        orphan_sweep_after,
+        stream_seal_knobs,
+        segment_store_config,
+        stream_retention,
+        Duration::ZERO,
+        false,
+        None,
+        None,
+        None,
+        ttl_reaper::DEFAULT_TTL_SWEEP_INTERVAL,
+        BackupStoreConfig::default(),
+        pitr_snapshot_cadence,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
 /// Like [`run_node_with_streams_quiesce_and_backup_store`], but for an
 /// already-[`Node::bind`]-bound node (the bound-node dual, as
 /// [`run_bound_node_with`] is of [`run_node_with`]). Every knob this wrapper
@@ -18509,8 +18561,68 @@ pub async fn run_node_control_with_stores(
     // See `run_node_with_streams_quiesce_and_ttl_sweep_interval`'s matching
     // comment: the node's own identity must be `addrs.id`, not the unrelated
     // `config::node_id(index)` minting convention.
-    let bound = Node::bind_control(addrs.id.clone(), addrs, dir)
-        .await?
+    let bound = Node::bind_control(addrs.id.clone(), addrs, dir).await?;
+    run_bound_node_control_with_stores(
+        bound,
+        config,
+        index,
+        backend,
+        orphan_sweep_after,
+        segment_store_config,
+        backup_store_config,
+        stream_retention,
+        pitr_retention,
+    )
+    .await
+}
+
+/// Start an already-[`Node::bind_control`]-bound control-only node `index`
+/// of `config` with the default stores and retention: the bound-node dual
+/// of [`run_node_control`], for a test that binds every node (holding its
+/// listeners) before it assembles `config` from the bound addresses.
+///
+/// # Errors
+/// As [`run_node_control`].
+#[cfg(feature = "server")]
+pub async fn run_bound_node_control(
+    bound: BoundControlNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+) -> std::io::Result<Node> {
+    run_bound_node_control_with_stores(
+        bound,
+        config,
+        index,
+        backend,
+        DEFAULT_ORPHAN_SWEEP_AFTER,
+        SegmentStoreConfig::default(),
+        BackupStoreConfig::default(),
+        DEFAULT_STREAM_RETENTION,
+        pitr_janitor::DEFAULT_PITR_RETENTION,
+    )
+    .await
+}
+
+/// [`run_node_control_with_stores`] over an already-bound node (its
+/// innermost layer): applies `config`'s settings to `bound` and starts it.
+///
+/// # Errors
+/// As [`run_node_control`].
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "server")]
+pub async fn run_bound_node_control_with_stores(
+    bound: BoundControlNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    orphan_sweep_after: Duration,
+    segment_store_config: SegmentStoreConfig,
+    backup_store_config: BackupStoreConfig,
+    stream_retention: Duration,
+    pitr_retention: Duration,
+) -> std::io::Result<Node> {
+    let bound = bound
         .with_max_region_rtt(config.max_region_rtt())
         .with_repair_pacing(config.repair_pacing())
         .with_mrec(
@@ -18697,8 +18809,90 @@ pub async fn run_node_data_with_cluster_settings(
     // See `run_node_with_streams_quiesce_and_ttl_sweep_interval`'s matching
     // comment: the node's own identity must be `addrs.id`, not the unrelated
     // `config::node_id(index)` minting convention.
-    let bound = Node::bind_data(addrs.id.clone(), addrs, dir)
-        .await?
+    let bound = Node::bind_data(addrs.id.clone(), addrs, dir).await?;
+    run_bound_node_data_with_cluster_settings(
+        bound,
+        config,
+        index,
+        backend,
+        auto_split_bytes,
+        auto_split_change_rate,
+        auto_split_ops_rate,
+        quiesce_after,
+        heartbeat_batch,
+        stream_seal_knobs,
+        segment_store_config,
+        throttle_read_units,
+        throttle_write_units,
+        tablet_max_read_units,
+        tablet_max_write_units,
+        shared_wal,
+    )
+    .await
+}
+
+/// Start an already-[`Node::bind_data`]-bound data-only node `index` of
+/// `config` with [`run_node_data`]'s defaults: the bound-node dual of
+/// [`run_node_data`], for a test that binds every node (holding its
+/// listeners) before it assembles `config` from the bound addresses.
+///
+/// # Errors
+/// As [`run_node_data`].
+#[cfg(feature = "server")]
+pub async fn run_bound_node_data(
+    bound: BoundDataNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+) -> std::io::Result<Node> {
+    run_bound_node_data_with_cluster_settings(
+        bound,
+        config,
+        index,
+        backend,
+        None,
+        None,
+        None,
+        Duration::ZERO,
+        false,
+        StreamSealKnobs::default(),
+        SegmentStoreConfig::default(),
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
+/// [`run_node_data_with_cluster_settings`] over an already-bound node (its
+/// innermost layer).
+///
+/// # Errors
+/// As [`run_node_data`].
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "server")]
+pub async fn run_bound_node_data_with_cluster_settings(
+    bound: BoundDataNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    auto_split_bytes: Option<u64>,
+    auto_split_change_rate: Option<u64>,
+    auto_split_ops_rate: Option<u64>,
+    quiesce_after: Duration,
+    heartbeat_batch: bool,
+    stream_seal_knobs: StreamSealKnobs,
+    segment_store_config: SegmentStoreConfig,
+    throttle_read_units: Option<u64>,
+    throttle_write_units: Option<u64>,
+    tablet_max_read_units: Option<u64>,
+    tablet_max_write_units: Option<u64>,
+    shared_wal: bool,
+) -> std::io::Result<Node> {
+    let control_ids = config.control_ids();
+    let bound = bound
         .with_max_region_rtt(config.max_region_rtt())
         .with_campaign_max_inflight(config.campaign_max_inflight())
         .with_lag_stretch_max_x(config.lag_stretch_max_x())
