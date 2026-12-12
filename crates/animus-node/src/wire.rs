@@ -1452,7 +1452,17 @@ pub fn is_relayable_command(command: &MetaCommand) -> bool {
         // instead of relaying.
         | MetaCommand::PutCredential { .. }
         | MetaCommand::RotateCredential { .. }
-        | MetaCommand::RevokeCredential { .. } => true,
+        | MetaCommand::RevokeCredential { .. }
+        // Replica-set CAS (ADR 0077 phase 2, issue #1273): the placement
+        // reconciler still proposes it directly off its own live `RaftNode`
+        // handle, but the tablet force-new-configuration recovery runs on the
+        // SURVIVOR's node (which is rarely the control leader) and must commit
+        // `CasTabletReplicas [survivor]` after rewriting its WAL. The epoch
+        // compare-and-swap is the safety check; the relay arrives only over
+        // the mutually authenticated intra port, like the other catalog
+        // commands above. A leader that predates this arm refuses the relay by
+        // name (the operator re-sends once the roll finishes); nothing wedges.
+        | MetaCommand::CasTabletReplicas { .. } => true,
 
         // Online growth (ADR 0030): admin add-member registers a new raftkv
         // id as `Down` — see the doc above for why this is safe to relay
@@ -1466,14 +1476,10 @@ pub fn is_relayable_command(command: &MetaCommand) -> bool {
 
         // No commit-log bookkeeping to relay — never sent over this path.
         MetaCommand::NoOp => false,
-        // Epoch-CAS placement command — control-plane-internal, proposed
-        // directly by the placement reconciler off its own live `RaftNode`
-        // handle, never through the wire relay.
-        MetaCommand::CasTabletReplicas { .. } => false,
         // Directed-Placing dwell-gated retarget (ADR 0062 §2, issue #528
         // fix): proposed directly by the control-plane leader's own
         // `reconcile_loop` off its own live `RaftNode` handle — the same
-        // class as `CasTabletReplicas` just above, never a tablet leader's
+        // class as the placement reconciler's own `CasTabletReplicas`, never a tablet leader's
         // own report (that's `MarkSplitPlacingDone`, which IS relayable).
         MetaCommand::RetargetSplitPlacing { .. } => false,
         // See this function's own doc: destructive/housekeeping actions
@@ -1950,6 +1956,13 @@ mod tests {
         };
 
         let true_cases: Vec<MetaCommand> = vec![
+            // ADR 0077 phase 2: the tablet recovery commits its CAS from the
+            // survivor's node.
+            MetaCommand::CasTabletReplicas {
+                tablet: TabletId(1),
+                expected_epoch: Epoch::INITIAL,
+                replicas: vec![],
+            },
             // ADR 0073 Phase 2 (P2-C): relays (boot-time self-report).
             MetaCommand::ReportNodeVersion {
                 node: nid(1),
@@ -2270,11 +2283,6 @@ mod tests {
                 node: nid(1),
                 labels: Default::default(),
                 status: NodeStatus::Active,
-            },
-            MetaCommand::CasTabletReplicas {
-                tablet: TabletId(1),
-                expected_epoch: Epoch::INITIAL,
-                replicas: vec![],
             },
             MetaCommand::RetargetSplitPlacing {
                 tablet: TabletId(2),

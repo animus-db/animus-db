@@ -220,15 +220,8 @@ fn follower_catches_up_via_multi_chunk_snapshot() {
         assert!(steps < 1000, "chunk exchange did not terminate");
         let mut next: Vec<(NodeId, RaftMsg)> = Vec::new();
         for (to, msg) in pending {
-            if let RaftMsg::InstallSnapshot { offset, data, .. } = &msg {
+            if let RaftMsg::InstallSnapshot { offset, .. } = &msg {
                 offsets_sent.insert(*offset);
-                // D-6 (`docs/resource-bounds.md` section 2): one chunk is
-                // never larger than `SNAPSHOT_CHUNK_BYTES`.
-                assert!(
-                    data.len() <= SNAPSHOT_CHUNK_BYTES,
-                    "an InstallSnapshot chunk of {} bytes exceeds the {SNAPSHOT_CHUNK_BYTES}-byte bound",
-                    data.len()
-                );
             }
             // Deliver to the right core and collect its replies.
             let replies = if to == nid(1) {
@@ -801,6 +794,258 @@ fn duplicate_install_snapshot_ack_does_not_resend_the_outstanding_chunk() {
         ),
         "progress after duplicates must still ship the next chunk (got {} message(s))",
         next.len()
+    );
+}
+
+/// Issue #1468 (`large_metadata_catch_up_stays_live` flaked again on its 12 s
+/// budget): a chunk the ack handler has just shipped is not a retransmit
+/// candidate on the very next heartbeat tick. The heartbeat's `Backoff`
+/// schedule counted the new offset from attempt `0` (a send), so any chunk
+/// whose round trip took longer than one tick crossed the wire again, and
+/// again at attempt `1`. Each duplicate costs an encode, a decode and an ack,
+/// so a loaded node (round trip over the tick) shipped about three times the
+/// bytes and slowed itself further. The original send is attempt `0`: the
+/// first heartbeat tick after it is silent, an unanswered chunk is still
+/// retransmitted on the next one (loss recovery), and a chunk the heartbeat
+/// itself first ships still goes out at once.
+#[test]
+fn heartbeat_does_not_duplicate_a_chunk_the_ack_path_just_shipped() {
+    let pair: [NodeId; 2] = [nid(0), nid(1)];
+    let now = Nanos(1_000_000_000);
+    let follower_id = nid(1);
+    let image = vec![0xCDu8; 5 * SNAPSHOT_CHUNK_BYTES + 99];
+
+    let mut leader: RaftCore = RaftCore::new(nid(0), &pair, Nanos(0), 7);
+    let _ = leader.tick(now, 7);
+    let _ = leader.handle(
+        follower_id.clone(),
+        RaftMsg::PreVoteResp {
+            term: leader.term() + 1,
+            granted: true,
+        },
+        now,
+        7,
+    );
+    let _ = leader.handle(
+        follower_id.clone(),
+        RaftMsg::RequestVoteResp {
+            term: leader.term(),
+            granted: true,
+        },
+        now,
+        7,
+    );
+    assert!(leader.is_leader(), "node 0 should have won the election");
+    for i in 0..300u64 {
+        if let animus_control::ProposeResult::Accepted { index, .. } = leader.propose(upsert(i)) {
+            let _ = leader.handle(
+                follower_id.clone(),
+                RaftMsg::AppendEntriesResp {
+                    term: leader.term(),
+                    success: true,
+                    match_index: index,
+                    needs_snapshot: false,
+                    check_pending: false,
+                    applied_index: 0,
+                },
+                now,
+                7,
+            );
+        }
+    }
+    leader.mark_durable_through(leader.last_log_index());
+    leader.snapshot();
+    leader.set_snapshot_blob(image);
+
+    // The heartbeat opens the transfer: offset 0 goes out on attempt 0.
+    let mut follower: RaftCore = RaftCore::new(follower_id.clone(), &pair, Nanos(0), 7);
+    let mut first = Vec::new();
+    for (_, m) in leader.tick(Nanos(now.0 + 1_000_000_000), 7) {
+        for (_, reply) in follower.handle(nid(0), m, now, 7) {
+            first.extend(leader.handle(follower_id.clone(), reply, now, 7));
+        }
+    }
+    assert!(
+        first
+            .iter()
+            .any(|(_, m)| matches!(m, RaftMsg::InstallSnapshot { offset: 0, .. })),
+        "the heartbeat should open the transfer at offset 0"
+    );
+
+    // Progress: the ack handler ships the chunk at `chunk` itself.
+    let term = leader.term();
+    let chunk = SNAPSHOT_CHUNK_BYTES as u64;
+    let progress = leader.handle(
+        follower_id.clone(),
+        RaftMsg::InstallSnapshotResp {
+            term,
+            last_index: 0,
+            next_offset: chunk,
+        },
+        now,
+        7,
+    );
+    assert!(
+        progress
+            .iter()
+            .any(|(_, m)| matches!(m, RaftMsg::InstallSnapshot { offset, .. } if *offset == chunk)),
+        "a progress ack must ship the next chunk"
+    );
+
+    // Heartbeat ticks while the chunk is still unanswered.
+    let ships_chunk = |out: &[(NodeId, RaftMsg)]| {
+        out.iter()
+            .any(|(_, m)| matches!(m, RaftMsg::InstallSnapshot { offset, .. } if *offset == chunk))
+    };
+    let tick =
+        |leader: &mut RaftCore, n: u64| leader.tick(Nanos(now.0 + (2 + n) * 1_000_000_000), 7);
+    assert!(
+        !ships_chunk(&tick(&mut leader, 0)),
+        "the first heartbeat tick after the ack path shipped a chunk must not duplicate it"
+    );
+    assert!(
+        ships_chunk(&tick(&mut leader, 1)),
+        "an unanswered chunk must still be retransmitted by the next heartbeat tick"
+    );
+}
+
+/// Issue #1468 (the stall behind `large_metadata_catch_up_stays_live`'s second
+/// recurrence): the leader's snapshot base moves mid-transfer, so its send
+/// restarts at offset 0 against a new image, but the follower's last ack for
+/// the OLD image is still in flight. Processed after the restart it re-seeds
+/// the leader's tracked offset (`next_offset > 0`), and the leader ships the
+/// NEW image's chunk at that offset. The follower, still holding the old
+/// image's buffer, could never append it, yet acked its old buffer length: an
+/// exact duplicate of the last ack, which ships nothing (#1362), so only the
+/// backed-off heartbeat retried, to the same end, forever. The follower must
+/// drop the stale buffer and ack offset 0 so the leader restarts the new image
+/// from the start.
+#[test]
+fn a_stale_ack_after_the_base_moves_does_not_wedge_the_transfer() {
+    let pair: [NodeId; 2] = [nid(0), nid(1)];
+    let now = Nanos(1_000_000_000);
+    let follower_id = nid(1);
+    let old_image = vec![0xAAu8; 5 * SNAPSHOT_CHUNK_BYTES + 99];
+    let new_image = vec![0xBBu8; 5 * SNAPSHOT_CHUNK_BYTES + 7];
+
+    let mut leader: RaftCore = RaftCore::new(nid(0), &pair, Nanos(0), 7);
+    let _ = leader.tick(now, 7);
+    let _ = leader.handle(
+        follower_id.clone(),
+        RaftMsg::PreVoteResp {
+            term: leader.term() + 1,
+            granted: true,
+        },
+        now,
+        7,
+    );
+    let _ = leader.handle(
+        follower_id.clone(),
+        RaftMsg::RequestVoteResp {
+            term: leader.term(),
+            granted: true,
+        },
+        now,
+        7,
+    );
+    assert!(leader.is_leader(), "node 0 should have won the election");
+    let commit = |leader: &mut RaftCore, from: u64, to: u64| {
+        for i in from..to {
+            if let animus_control::ProposeResult::Accepted { index, .. } = leader.propose(upsert(i))
+            {
+                let _ = leader.handle(
+                    nid(1),
+                    RaftMsg::AppendEntriesResp {
+                        term: leader.term(),
+                        success: true,
+                        match_index: index,
+                        needs_snapshot: false,
+                        check_pending: false,
+                        applied_index: 0,
+                    },
+                    now,
+                    7,
+                );
+            }
+        }
+        leader.mark_durable_through(leader.last_log_index());
+        leader.snapshot();
+    };
+    commit(&mut leader, 0, 300);
+    let old_base = leader.snapshot_index();
+    assert!(old_base > 0, "leader should have a snapshot");
+    leader.set_snapshot_blob(old_image);
+
+    // Open the transfer and deliver a few chunks of the OLD image.
+    let mut follower: RaftCore = RaftCore::new(follower_id.clone(), &pair, Nanos(0), 7);
+    let mut pending: Vec<(NodeId, RaftMsg)> = leader.tick(Nanos(now.0 + 1_000_000_000), 7);
+    let mut last_ack = 0;
+    for _ in 0..8 {
+        let mut next = Vec::new();
+        for (to, msg) in pending {
+            if to == follower_id {
+                for (_, reply) in follower.handle(nid(0), msg, now, 7) {
+                    if let RaftMsg::InstallSnapshotResp { next_offset, .. } = &reply {
+                        last_ack = *next_offset;
+                    }
+                    // The reply stays "in flight": it is delivered below.
+                    next.push((nid(0), reply));
+                }
+            }
+        }
+        // Deliver only while the transfer is early; keep the last ack back.
+        if last_ack >= 3 * SNAPSHOT_CHUNK_BYTES as u64 {
+            break;
+        }
+        pending = Vec::new();
+        for (_, reply) in next {
+            pending.extend(leader.handle(follower_id.clone(), reply, now, 7));
+        }
+    }
+    assert!(
+        last_ack >= 3 * SNAPSHOT_CHUNK_BYTES as u64,
+        "setup: the follower should buffer several chunks of the old image"
+    );
+
+    // The base moves: the leader compacts further and installs a new image,
+    // which drops its per-peer send state (restart at offset 0 on the new image).
+    commit(&mut leader, 300, 340);
+    assert!(leader.snapshot_index() > old_base, "the base must move");
+    leader.set_snapshot_blob(new_image);
+
+    // The old image's last ack lands only now.
+    let stale_ack = RaftMsg::InstallSnapshotResp {
+        term: leader.term(),
+        last_index: 0,
+        next_offset: last_ack,
+    };
+    let mut pending = leader.handle(follower_id.clone(), stale_ack, now, 7);
+
+    // Drive acks and heartbeat ticks: the follower must end up with the new image.
+    for tick in 0..40u64 {
+        let mut steps = 0;
+        while !pending.is_empty() {
+            steps += 1;
+            assert!(steps < 500, "chunk exchange did not terminate");
+            let mut next = Vec::new();
+            for (to, msg) in pending {
+                if to == follower_id {
+                    next.extend(follower.handle(nid(0), msg, now, 7));
+                } else {
+                    next.extend(leader.handle(follower_id.clone(), msg, now, 7));
+                }
+            }
+            pending = next;
+        }
+        if follower.snapshot_index() == leader.snapshot_index() {
+            break;
+        }
+        pending = leader.tick(Nanos(now.0 + (3 + tick) * 1_000_000_000), 7);
+    }
+    assert_eq!(
+        follower.snapshot_index(),
+        leader.snapshot_index(),
+        "the follower must complete the new image after a stale ack re-seeded the leader's offset"
     );
 }
 

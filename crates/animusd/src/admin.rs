@@ -45,6 +45,7 @@
 //! - `POST /admin/storage/flush`       — `{tablet}`
 //! - `POST /admin/storage/compact`     — `{tablet}`
 //! - `POST /admin/raftkv/reconfigure`  — `{tablet, voters}`
+//! - `POST /admin/tablet/force-new-config` — `{tablet, acknowledge_data_loss?, expect_last_log_index?}` — ADR 0077 phase 2: recover a tablet group that lost its voter majority from THIS node's replica (plan unless acknowledged)
 //! - `GET  /admin/member/drain-status` — decommission poll `?node=` (ADR 0032 PR3)
 //! - `POST /admin/drain`               — `{node}`
 //! - `POST /admin/member/add`          — `{node, labels?}` — online growth (ADR 0030)
@@ -642,6 +643,9 @@ impl AdminHost for ClientCtx {
     async fn action_reconfigure(&self, body: &[u8]) -> (u16, Value) {
         action_reconfigure(self, body)
     }
+    async fn action_force_tablet_config(&self, body: &[u8]) -> (u16, Value) {
+        action_force_tablet_config(self, body).await
+    }
     async fn action_drain(&self, body: &[u8]) -> (u16, Value) {
         action_drain(self, body)
     }
@@ -830,6 +834,9 @@ impl<E: Env, R: RelayClient> AdminHost for GenericAdminHost<E, R> {
     }
     async fn action_reconfigure(&self, body: &[u8]) -> (u16, Value) {
         action_reconfigure(&self.0, body)
+    }
+    async fn action_force_tablet_config(&self, body: &[u8]) -> (u16, Value) {
+        action_force_tablet_config(&self.0, body).await
     }
     async fn action_drain(&self, body: &[u8]) -> (u16, Value) {
         action_drain(&self.0, body)
@@ -3049,6 +3056,133 @@ async fn action_remove_control_member<E: Env, R: RelayClient>(
         ),
         Err(e) => (409, json!({"error": e})),
     }
+}
+
+/// `POST /admin/tablet/force-new-config` request body (ADR 0077 phase 2).
+#[derive(Deserialize)]
+struct ForceTabletConfigReq {
+    tablet: u64,
+    /// The operator's explicit acknowledgement that writes this replica never
+    /// received are lost and that the group's other replicas must be wiped.
+    /// Absent or `false`: a read-only plan.
+    #[serde(default)]
+    acknowledge_data_loss: bool,
+    /// When acknowledging: refuse unless the survivor's log still ends at
+    /// this index (the plan's `last_log_index`).
+    #[serde(default)]
+    expect_last_log_index: Option<u64>,
+}
+
+fn force_config_plan_json(p: &animus_control::recover::ForceNewConfigPlan) -> Value {
+    json!({
+        "survivor": p.node,
+        "old_term": p.old_term,
+        "highest_known_term": p.highest_known_term,
+        "new_term": p.new_term,
+        "old_voters": p.old_voters,
+        "old_learners": p.old_learners,
+        "snapshot_index": p.snapshot_index,
+        "last_log_index": p.last_log_index,
+        "tail_entries_commit_unknown": p.tail_entries,
+        "config_entry_index": p.config_entry_index,
+        "already_single_voter": p.already_single_voter,
+    })
+}
+
+/// `POST /admin/tablet/force-new-config {tablet, acknowledge_data_loss?,
+/// expect_last_log_index?}` (ADR 0077 phase 2, issue #1273): force a new
+/// single-voter configuration on THIS node's replica of a tablet group that
+/// permanently lost its majority. Never automatic and never unacknowledged.
+///
+/// Order (ADR section 9): the node's reconciler rewrites the group's WAL
+/// first (stopping only that group), then this handler commits
+/// `CasTabletReplicas { tablet, expected_epoch, [survivor] }` on the control
+/// plane, which keeps its own majority. The normal repair machinery then
+/// re-grows the group to its policy RF. A CAS that does not commit leaves the
+/// survivor serving as a one-voter group; re-running the same request is
+/// safe (the WAL step is idempotent and the CAS is re-derived from the
+/// current epoch).
+async fn action_force_tablet_config<E: Env, R: RelayClient>(
+    ctx: &ClientCtx<E, R>,
+    body: &[u8],
+) -> (u16, Value) {
+    let req: ForceTabletConfigReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let tablet = TabletId(req.tablet);
+    let args = animus_cp_data::host::TabletRecoveryRequestArgs {
+        tablet,
+        acknowledged: req.acknowledge_data_loss,
+        expect_last_log_index: req.expect_last_log_index,
+    };
+    let report = match ctx.edge.request_tablet_recovery(&ctx.env, args).await {
+        Ok(r) => r,
+        Err(e) => return (409, json!({"error": e})),
+    };
+    let txns: Vec<Value> = report
+        .in_doubt_txns
+        .iter()
+        .map(|t| serde_json::to_value(t).unwrap_or(Value::Null))
+        .collect();
+    let mut out = json!({
+        "tablet": req.tablet,
+        "applied": report.applied,
+        "plan": force_config_plan_json(&report.plan),
+        "backup_file": report.backup_file,
+        "commit_index": report.commit_index,
+        "in_doubt_txns": txns,
+        "may_lose": "writes the old group acknowledged that this replica never received; \
+                     multi-item transactions can be left partial (each in-doubt id above is \
+                     resolved by the coordinator, an absent record aborts)",
+    });
+    if !report.applied {
+        out["next"] = json!(
+            "re-send with acknowledge_data_loss=true and expect_last_log_index set to the \
+             plan's last_log_index, on the replica with the HIGHEST log; wipe every other \
+             replica's data before it runs again"
+        );
+        return (200, out);
+    }
+
+    // Step 2: correct the control plane's replica set, CAS on the current epoch.
+    let survivor = report.plan.node.clone();
+    let deadline = ctx
+        .env
+        .now()
+        .saturating_add(std::time::Duration::from_secs(15));
+    let mut committed = false;
+    let mut last_err = String::new();
+    while ctx.env.now() < deadline {
+        let meta = ctx.effective_metadata();
+        let Some(t) = meta.tablets.get(&tablet) else {
+            last_err = "the tablet left the tablet map".to_string();
+            break;
+        };
+        if t.replicas == [survivor.clone()] {
+            committed = true;
+            break;
+        }
+        let cmd = animus_control::MetaCommand::CasTabletReplicas {
+            tablet,
+            expected_epoch: t.epoch,
+            replicas: vec![survivor.clone()],
+        };
+        if !ctx.propose_schema(&cmd).await {
+            last_err = "no control leader accepted the proposal".to_string();
+        }
+        ctx.env.sleep(std::time::Duration::from_millis(250)).await;
+    }
+    out["control_plane_committed"] = json!(committed);
+    if !committed {
+        out["control_plane_note"] = json!(format!(
+            "the WAL was rewritten but the control plane's replica set was not corrected \
+             ({last_err}); the survivor serves as a one-voter group meanwhile. Re-send the \
+             same request to retry the CAS."
+        ));
+        return (202, out);
+    }
+    (200, out)
 }
 
 /// `POST /admin/control/transfer {to}` — move control-plane leadership to

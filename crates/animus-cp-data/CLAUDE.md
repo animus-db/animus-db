@@ -3684,3 +3684,17 @@ materializes (sim only; `LsmEngine` is metadata-only), so a sim test that measur
 engine reads wraps the engine and leaves `approx_bytes_in_range` uncounted
 (`tests/it/scan_byte_cap.rs`).
 
+## Tablet force-new-configuration recovery (`host.rs`, ADR 0077 phase 2, issue #1273)
+
+`Reconciler::force_new_configuration(view, args)` plans (read-only) or, acknowledged,
+stops ONLY the target group (unregister, `shutdown`, wait `is_stopped`, close the
+stream; never `finish_teardown`'s erase), rewrites its WAL through
+`animus_control::recover::apply_target` (per-group file or the shared WAL), and clears
+the claim so the next tick re-hosts it. It runs on the reconciler loop's own task
+(a `TabletRecoveryRequest` through the mailbox `animusd` installs), so it cannot
+interleave with `tick`: no recovering mark is needed. The live-majority guard reads
+the survivor's recorded voters against `view.down`, NOT `Metadata`'s replica list
+(repair swaps dead replicas in `Metadata` while the Raft group still names them). A
+timed-out stop parks the node in `stopping` with `keep_files` so the sweep never
+erases. Order is WAL first, then the control-plane CAS (done by the admin handler in
+`animusd`). Corpus: `animusd` `sim_cluster_tablet_recovery`.

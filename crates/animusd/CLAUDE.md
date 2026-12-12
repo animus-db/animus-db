@@ -12878,3 +12878,19 @@ before healing; see
   nothing refunds its pre-charge (`throttle_refund_read`), locally too; a failed
   scan is a `"; retry"` error, never an empty page. Pinned by
   `sim_cluster_eventual_reads`.
+
+## `POST /admin/tablet/force-new-config` (`admin.rs`, ADR 0077 phase 2, issue #1273)
+
+Tablet-group force-new-configuration recovery on the SURVIVOR's node. The handler
+sends a `TabletRecoveryRequest` through `ClusterEdgeState::install_tablet_recovery`'s
+mailbox to the reconciler loop (`tablet_host_reconciler_loop`, and
+`spawn_reconciler_loop` in `SimCluster`: both `select` on it and answer before the
+next `tick`), then commits `CasTabletReplicas [survivor]` itself (re-reading the epoch
+each attempt, 15 s). Plan unless `acknowledge_data_loss`; `expect_last_log_index`
+refuses a moved log; `409` = refused (nothing written), `202` = WAL done, CAS pending
+(re-send). `CasTabletReplicas` is on the relay allowlist for this (`animus-node` `wire`).
+CLI: `animus admin tablet-force-new-config`. Runbook `docs/runbook/tablet-quorum-loss.md`.
+Corpus `sim_cluster_tablet_recovery` (knob `ANIMUS_TABLET_RECOVERY_SEEDS`). Test gotchas:
+in `SimCluster`, `heal_all()` also restarts crashed nodes and lets a cut-off survivor
+catch up (do not heal before killing the pair); a client write to a quorum-less
+leader is appended and moves `last_log_index`, so re-plan right before the ack.

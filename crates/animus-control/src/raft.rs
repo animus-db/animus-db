@@ -261,6 +261,14 @@ enum SnapshotResend {
 /// produces before either real progress or the next heartbeat arrives.
 const SNAPSHOT_ACK_RESEND_CAP: u32 = 8;
 
+/// Issue #1468: the heartbeat `Backoff` attempt count a chunk starts at when
+/// the ack handler has already shipped it (see `snapshot_chunk_for`). `3` is
+/// not a power of two, so the first heartbeat tick after the send is
+/// suppressed, and the next attempt (`4`) retransmits: the first retransmit
+/// of an unanswered fresh chunk comes on the second heartbeat tick, not the
+/// first, and the doubling schedule continues from there.
+const SNAPSHOT_FRESH_CHUNK_BACKOFF_START: u32 = 3;
+
 /// Ceiling on `SnapshotResend::Backoff`'s exponential thinning (the
 /// heartbeat tick's own schedule, `snapshot_chunk_for`'s own doc) — found
 /// in review of the schedule's first cut, which doubled the gap between
@@ -5423,6 +5431,27 @@ where
             });
         }
 
+        // Issue #1468: a chunk at a NONZERO offset of a different image than
+        // the one buffered (a base that moved mid-transfer: the leader's
+        // `snapshot_upto` restarts its send at offset 0 against the new image,
+        // but a late ack for the old image can re-seed its tracked offset
+        // past 0 before the next send) can never be appended. Acking the
+        // stale buffer's length told the leader this image was progressing at
+        // that offset, which it answered with the same unappendable chunk:
+        // every ack was then an exact duplicate of the last, ships nothing
+        // (#1362), and only the backed-off heartbeat retried, to the same
+        // end, so the catch-up stalled for good. Drop the stale buffer and
+        // ack offset 0, the "I hold nothing of this image" answer the leader
+        // already restarts from. A strictly OLDER image's late chunk is just
+        // ignored, as before: it must not destroy the newer image's progress.
+        if offset != 0
+            && let Some(inc) = &self.incoming_snapshot
+            && (inc.last_index != last_index || inc.total != total)
+            && last_index >= inc.last_index
+        {
+            self.incoming_snapshot = None;
+        }
+
         // Append only a chunk that lands exactly at our current end, keeping the
         // buffer contiguous (a reordered/duplicate chunk is ignored and re-driven
         // by the next ack's `next_offset`).
@@ -7105,13 +7134,29 @@ where
             // A fresh record starts at attempt 0, which is never suppressed, so
             // it always proceeds to the send below that sets `last_sent` —
             // this cannot leave a record with neither field set.
-            let attempts = &mut self
-                .snapshot_send
-                .entry(peer.clone())
-                .or_default()
-                .heartbeat_attempts;
+            let rec = self.snapshot_send.entry(peer.clone()).or_default();
+            // Issue #1468: when the offset just moved and a chunk for it is
+            // ALREADY on the wire (the ack handler shipped it, which is how
+            // every chunk after the first goes out), this heartbeat tick is
+            // not a retransmit opportunity but a redundant duplicate: attempt
+            // `0` is that original send. Resending at once made every chunk
+            // that took longer than one tick to round-trip cross the wire
+            // again (and again at attempt `1`), and each duplicate costs a
+            // full encode, decode and ack, so a loaded node (round trip over
+            // the tick) shipped ~3x the bytes and slowed itself further.
+            // Count the original send as attempt `0` and give it
+            // one quiet tick (`SNAPSHOT_FRESH_CHUNK_BACKOFF_START`) before the
+            // first retransmit; loss recovery is unchanged beyond that
+            // delay. A chunk the heartbeat itself first ships (an initial
+            // offer, a restart) still goes out on attempt `0`.
+            let shipped_by_ack_path = rec.last_sent.map(|(o, _)| o) == Some(offset);
+            let attempts = &mut rec.heartbeat_attempts;
             if attempts.0 != offset {
-                *attempts = (offset, 0);
+                *attempts = if shipped_by_ack_path {
+                    (offset, SNAPSHOT_FRESH_CHUNK_BACKOFF_START)
+                } else {
+                    (offset, 0)
+                };
             }
             let n = attempts.1;
             attempts.1 = attempts.1.saturating_add(1);

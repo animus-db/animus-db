@@ -105,7 +105,7 @@ landed with ADR 0073 Phase 3 (E-7).
 | ID | Criterion | Status | Evidence | Owner |
 |---|---|---|---|---|
 | E-1 | `docs/runbook/` exists with node replace and decommission (ADR 0032 drain) | Met | `docs/runbook/` exists (index `docs/runbook/README.md`) with `node-replace.md` and `node-decommission.md` (ADR 0032 drain), plus `node-down.md`, `tablet-unavailable.md` and the rest. Maturity: written from the code and ADRs, not executed on a real multi-node cluster (see E-9) | e |
-| E-2 | Control-plane quorum-loss procedure written, including whether an unsafe-recovery tool is needed | Met (control plane) | ADR 0077: `animusd recover-control` (offline force-new-configuration, ack flag, simulation corpus `force_new_configuration`); runbook `control-plane-quorum-loss.md`. Not drilled on a real cluster; tablet-group form is phase 2 | e |
+| E-2 | Control-plane quorum-loss procedure written, including whether an unsafe-recovery tool is needed | Met (control plane and tablet groups) | ADR 0077: `animusd recover-control` (offline force-new-configuration, ack flag, simulation corpus `force_new_configuration`); runbook `control-plane-quorum-loss.md`. Tablet-group form (phase 2, issue #1273): online per-group `POST /admin/tablet/force-new-config` (`animus admin tablet-force-new-config`), ack flag, corpus `sim_cluster_tablet_recovery`; runbook `tablet-quorum-loss.md`. Not drilled on a real cluster; it cannot enumerate the partial cross-tablet transactions a lost tail leaves | e |
 | E-3 | Backup, restore and PITR drill documented and executed once | Partially met | Procedure and drill written in `docs/runbook/backup-restore-pitr.md`, executed once with `curl` on a local dev cluster on in-memory engines on 2026-10-04. Missing: the page itself says this is "not a real drill": no S3 backend, real disks or restore into a fresh cluster; game-day drill 11 (`docs/runbook/game-day.md`) is unexecuted | e |
 | E-4 | Certificate rotation procedure (restart-time `TlsConfig::load()`) | Met | `docs/runbook/cert-rotation.md` (leaf and CA rotation, restart-time `TlsConfig::load()`) and `docs/runbook/cert-expiry.md`; mechanism ADR 0064. The page states it was not executed on a real cluster | e |
 | E-5 | Encryption key rotation procedure | Met | `docs/runbook/encryption-key-rotation.md`; mechanism ADR 0069. Not executed on a real cluster | e |
@@ -154,7 +154,7 @@ date. Waivers are re-reviewed at every release.
 
 ## Summary (2026-11-14)
 
-Met: X-1 to X-11, A-4, B-4, C-1 to C-5, D-1 to D-8, E-1, E-2 (control plane),
+Met: X-1 to X-11, A-4, B-4, C-1 to C-5, D-1 to D-8, E-1, E-2 (control plane and tablet groups),
 E-4 to E-7, F-1, F-3, F-5, G-1, G-6, G-8.
 
 Partially met: A-1, B-2, B-3, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
