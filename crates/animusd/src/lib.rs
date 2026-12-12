@@ -9271,15 +9271,23 @@ impl<E: Env> ClusterEdgeState<E> {
         env: &E,
         args: animus_cp_data::host::TabletRecoveryRequestArgs,
     ) -> Result<animus_cp_data::host::TabletRecoveryReport, String> {
-        let tx = self
+        let mut tx = self
             .tablet_recovery
             .lock()
             .expect("tablet_recovery poisoned")
             .clone()
             .ok_or_else(|| "this node runs no tablet host (no data role)".to_string())?;
         let (reply, rx) = futures::channel::oneshot::channel();
-        tx.unbounded_send(animus_cp_data::host::TabletRecoveryRequest { args, reply })
-            .map_err(|_| "this node's tablet host is not running".to_string())?;
+        tx.try_send(animus_cp_data::host::TabletRecoveryRequest { args, reply })
+            .map_err(|e| {
+                if e.is_full() {
+                    "this node's tablet host already has recovery requests in flight; retry \
+                     when they finish"
+                        .to_string()
+                } else {
+                    "this node's tablet host is not running".to_string()
+                }
+            })?;
         // The recovery waits for the group to stop (up to the reclaim stop
         // timeout) and fsyncs; give it that and some margin.
         let limit = animus_cp_data::host::RECLAIM_STOP_TIMEOUT + Duration::from_secs(20);
