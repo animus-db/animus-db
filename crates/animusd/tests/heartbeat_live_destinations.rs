@@ -149,66 +149,55 @@ async fn join_control_nonvoter(
     new_control_id: u64,
     dir: &Path,
 ) -> (Node, RoleAddrs) {
-    for attempt in 0..16 {
-        let raw = support::free_addrs(6);
-        let addrs = RoleAddrs {
-            id: nid(new_control_id),
-            role: NodeRole::Control,
-            internal: raw[0],
-            client: raw[1],
-            dynamo: raw[2],
-            admin: raw[3],
-            intra: raw[4],
-            console: raw[5],
-            advertise_host: None,
-            tls: None,
-            encryption_key_path: None,
-            labels: Default::default(),
-            overload: None,
-        };
-        let bound = match animusd::Node::bind_control(
-            nid(new_control_id),
-            addrs.clone(),
-            dir.join(format!("grow-{attempt}")),
+    // Bind-and-hold, no retry loop (issue #1433): `reserve_addrs` holds each
+    // port for the life of this process, so none can be stolen before the bind.
+    let raw = support::reserve_addrs(6);
+    let addrs = RoleAddrs {
+        id: nid(new_control_id),
+        role: NodeRole::Control,
+        internal: raw[0],
+        client: raw[1],
+        dynamo: raw[2],
+        admin: raw[3],
+        intra: raw[4],
+        console: raw[5],
+        advertise_host: None,
+        tls: None,
+        encryption_key_path: None,
+        labels: Default::default(),
+        overload: None,
+    };
+    let bound = animusd::Node::bind_control(nid(new_control_id), addrs.clone(), dir.join("grow"))
+        .await
+        .expect("bind the growth control-only node");
+    let mut client_route: std::collections::BTreeMap<animus_env::NodeId, String> =
+        std::collections::BTreeMap::new();
+    for (i, a) in config.nodes.iter().enumerate() {
+        client_route.insert(animusd::config::node_id(i), a.client.to_string());
+    }
+    let mut intra_route: std::collections::BTreeMap<animus_env::NodeId, String> =
+        std::collections::BTreeMap::new();
+    for (i, a) in config.nodes.iter().enumerate() {
+        intra_route.insert(animusd::config::node_id(i), a.intra.to_string());
+    }
+    let admin_addrs: Vec<SocketAddr> = config.nodes.iter().map(|n| n.admin).collect();
+    let node = bound
+        .start_control_with(
+            config.peer_book(),
+            config.control_ids(),
+            client_route,
+            intra_route,
+            admin_addrs,
+            StorageBackend::Memory,
+            animus_control::node::DEFAULT_ORPHAN_SWEEP_AFTER,
+            animusd::SegmentStoreConfig::default(),
+            animusd::BackupStoreConfig::default(),
+            animusd::DEFAULT_STREAM_RETENTION,
+            std::time::Duration::from_secs(35 * 24 * 60 * 60),
         )
         .await
-        {
-            Ok(b) => b,
-            Err(_) => {
-                sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        let mut client_route: std::collections::BTreeMap<animus_env::NodeId, String> =
-            std::collections::BTreeMap::new();
-        for (i, a) in config.nodes.iter().enumerate() {
-            client_route.insert(animusd::config::node_id(i), a.client.to_string());
-        }
-        let mut intra_route: std::collections::BTreeMap<animus_env::NodeId, String> =
-            std::collections::BTreeMap::new();
-        for (i, a) in config.nodes.iter().enumerate() {
-            intra_route.insert(animusd::config::node_id(i), a.intra.to_string());
-        }
-        let admin_addrs: Vec<SocketAddr> = config.nodes.iter().map(|n| n.admin).collect();
-        let node = bound
-            .start_control_with(
-                config.peer_book(),
-                config.control_ids(),
-                client_route,
-                intra_route,
-                admin_addrs,
-                StorageBackend::Memory,
-                animus_control::node::DEFAULT_ORPHAN_SWEEP_AFTER,
-                animusd::SegmentStoreConfig::default(),
-                animusd::BackupStoreConfig::default(),
-                animusd::DEFAULT_STREAM_RETENTION,
-                std::time::Duration::from_secs(35 * 24 * 60 * 60),
-            )
-            .await
-            .expect("open the growth control-only node's system-keyspace engine");
-        return (node, addrs);
-    }
-    panic!("could not bind the growth control-only node after retries");
+        .expect("open the growth control-only node's system-keyspace engine");
+    (node, addrs)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 10)]

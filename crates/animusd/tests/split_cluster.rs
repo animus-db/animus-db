@@ -32,17 +32,16 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use animusd::config::NodeRole;
 use animusd::{
-    ClientRequest, ClientResponse, ClusterConfig, ColumnType, MetaCommand, Node, RoleAddrs,
-    StorageBackend, TableSchema, read_frame,
+    ClientRequest, ClientResponse, ClusterConfig, ColumnType, MetaCommand, Node, StorageBackend,
+    TableSchema, read_frame,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
 mod support;
-use support::{await_data_nodes_active, await_leader, free_addrs};
+use support::{await_data_nodes_active, await_leader};
 
 async fn call(addr: SocketAddr, req: ClientRequest) -> Option<ClientResponse> {
     let mut stream = animusd::connect_client(addr).await.ok()?;
@@ -139,10 +138,12 @@ async fn admin(
 // ---- Full-cluster stop/restart -------------------------------------------
 
 /// Bring up a split cluster with a DURABLE data backend (`Lsm`, unlike
-/// `support::bring_up_split`'s always-`Memory` — this test restarts every
+/// `support::bring_up_split`'s `Memory` data nodes — this test restarts every
 /// node and relies on real on-disk durability, not on a survivor's live
 /// Raft replication) and return each node's own directory, so a
 /// full-outage restart can rebind every node on its own same dir/addresses.
+/// Bind-and-hold, no retry (issue #1433): see
+/// `support::bring_up_split_deadline`.
 async fn bring_up_split_durable(
     control_n: usize,
     data_n: usize,
@@ -154,79 +155,15 @@ async fn bring_up_split_durable(
     Vec<PathBuf>,
     Vec<PathBuf>,
 ) {
-    let total = control_n + data_n;
-    for attempt in 0..16 {
-        let addrs = free_addrs(total * 6);
-        let nodes_cfg: Vec<RoleAddrs> = (0..total)
-            .map(|i| {
-                let role = if i < control_n {
-                    NodeRole::Control
-                } else {
-                    NodeRole::Data
-                };
-                RoleAddrs {
-                    id: animusd::config::node_id(i),
-                    role,
-                    internal: addrs[6 * i],
-                    client: addrs[6 * i + 1],
-                    dynamo: addrs[6 * i + 2],
-                    admin: addrs[6 * i + 3],
-                    intra: addrs[6 * i + 4],
-                    console: addrs[6 * i + 5],
-                    advertise_host: None,
-                    tls: None,
-                    encryption_key_path: None,
-                    labels: Default::default(),
-                    overload: None,
-                }
-            })
-            .collect();
-        let config = ClusterConfig {
-            version: animusd::config::CLUSTER_CONFIG_VERSION,
-            nodes: nodes_cfg,
-            dynamo_auth: None,
-            cluster_settings: None,
-        };
-        let control_dirs: Vec<PathBuf> = (0..control_n)
-            .map(|i| dir.join(format!("a{attempt}-c{i}")))
-            .collect();
-        let data_dirs: Vec<PathBuf> = (0..data_n)
-            .map(|i| dir.join(format!("a{attempt}-d{i}")))
-            .collect();
-
-        let mut control_nodes = Vec::new();
-        let mut data_nodes = Vec::new();
-        let mut failed = false;
-        for (i, d) in control_dirs.iter().enumerate() {
-            match animusd::run_node_control(&config, i, d, StorageBackend::Lsm).await {
-                Ok(n) => control_nodes.push(n),
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        if !failed {
-            for (idx, d) in data_dirs.iter().enumerate() {
-                let i = control_n + idx;
-                match animusd::run_node_data(&config, i, d, StorageBackend::Lsm).await {
-                    Ok(n) => data_nodes.push(n),
-                    Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if !failed {
-            return (control_nodes, data_nodes, config, control_dirs, data_dirs);
-        }
-        for n in control_nodes.iter().chain(data_nodes.iter()) {
-            n.shutdown_graceful().await;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!("could not bring up a durable split cluster after retries (ports kept getting stolen)");
+    support::bring_up_split_deadline(
+        control_n,
+        data_n,
+        dir,
+        Duration::from_secs(60),
+        StorageBackend::Lsm,
+        StorageBackend::Lsm,
+    )
+    .await
 }
 
 /// How long a same-address restart's rebind retries before giving up
