@@ -35,7 +35,7 @@
 //! - `GET  /admin/system-table`        — browse the control-plane system keyspace (`?kind=&after=&limit=`, ADR 0038 addendum)
 //! - `GET  /admin/backups`             — the replicated backup catalog: id, name, table, status, per-tablet progress (including split re-planning, ADR 0059 §6), sizes, creation time (ADR 0059 §3/§4; pure observer — the DynamoDB wire surface, `CreateBackup`/`DescribeBackup`/`ListBackups`/`DeleteBackup`, is Train 1 PR④, `animusd::dynamo`)
 //! - `GET  /admin/restores`            — the replicated restore catalog: id, backup id, source/target table, status, destination tablet + its live state (ADR 0059 §7, Train 2; pure observer — the DynamoDB wire surface, `RestoreTableFromBackup`, is `animusd::dynamo::restore_table_from_backup`)
-//! - `GET  /admin/metrics`             — the metrics snapshot as JSON, plus per-tablet `stream_change_rates` (ADR 0042 §14, growth PR3 Fork F) and `request_rates` (W-09, ADR 0034 amendment)
+//! - `GET  /admin/metrics`             — the metrics snapshot as JSON, plus per-tablet `stream_change_rates` (ADR 0042 §14, growth PR3 Fork F) and `request_rates` (W-09, ADR 0034 amendment), plus `request_latency` (per op class and status histograms, ADR 0015 amendment)
 //! - `GET  /admin/metrics/history`     — periodic snapshots, ~2h ring buffer (ADR 0021 sparklines)
 //! - `GET  /admin/health`              — readiness: 503 until the control plane has had a RECENT leader, and 503 for good once a consensus-loop task has panicked (`consensus_task_panics`, issue #1220) (`leader_within` hysteresis, issue #595) — the Kubernetes readiness probe (ADR 0060); also carries the advisory `hosting_ramp` boolean plus `hosting_ramp_{hosted,deferred,unsettled}` counts (ADR 0078 section 3, staggered hosting), which never affect the verdict
 //! - `GET  /admin/ready`               — data-plane readiness (issue #1274): 200 when this node can serve the DynamoDB wire, i.e. it has synced `Metadata` at least once and no consensus-loop task has panicked; deliberately NOT gated on a recent control-plane leader (`control_leader_recent` is a diagnostic only). The operator's `readinessProbe`; `/admin/health` keeps the stricter control-leader semantics
@@ -2302,9 +2302,45 @@ fn metrics_view<E: Env, R: RelayClient>(ctx: &ClientCtx<E, R>) -> Value {
             })
         })
         .collect();
+    // ADR 0015 histogram amendment: the request-latency histograms, one entry
+    // per `(op_class, status)` series that has seen a request (the Prometheus
+    // text on `/metrics` always carries every series). Buckets are cumulative
+    // with their `le` in seconds; `p50`/`p95`/`p99` are the same linear
+    // bucket interpolation as `histogram_quantile` (an estimate, bounded by
+    // the bucket width).
+    let request_latency: Vec<Value> = ctx
+        .latency_snapshot()
+        .series
+        .iter()
+        .filter(|(_, h)| h.count() > 0)
+        .map(|((class, status), h)| {
+            let mut cum = 0_u64;
+            let mut buckets: Vec<Value> = animus_env::metrics::latency_bucket_les()
+                .iter()
+                .zip(h.buckets.iter())
+                .map(|(le, c)| {
+                    cum += c;
+                    json!({"le": le, "count": cum})
+                })
+                .collect();
+            cum += h.buckets[h.buckets.len() - 1];
+            buckets.push(json!({"le": "+Inf", "count": cum}));
+            json!({
+                "op_class": class.label(),
+                "status": status.label(),
+                "count": cum,
+                "sum_seconds": animus_env::metrics::nanos_as_seconds(h.sum_nanos),
+                "p50": h.quantile_seconds(0.50),
+                "p95": h.quantile_seconds(0.95),
+                "p99": h.quantile_seconds(0.99),
+                "buckets": buckets,
+            })
+        })
+        .collect();
     json!({
         "counters": counters,
         "is_leader": is_leader,
+        "request_latency": request_latency,
         "stream_change_rates": stream_change_rates,
         "request_rates": request_rates,
         "throttle": throttle,

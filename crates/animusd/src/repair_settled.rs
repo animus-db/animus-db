@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use animus_control::version::Gate;
 use animus_env::Nanos;
 use animus_tablet::{Epoch, TabletId};
 
@@ -51,6 +52,21 @@ pub(crate) async fn repair_settled_tick<E: Env, R: RelayClient>(
 ) {
     let meta = ctx.effective_metadata();
     if !meta.capacity_gate_open() {
+        proposed.clear();
+        return;
+    }
+    // The gate was judged on the applied `Metadata` just read, but the report
+    // is sent by a relay whose send-site check (ADR 0073, `encode_client_frame_
+    // gated`) reads the node-level `ClusterFeatures` handle, which the version
+    // feeder refreshes on its own schedule and which starts at the floor on a
+    // restarted process. Re-read the view into the handle first (the shape of
+    // `relay_gate_verdict` and `sync_node_capacity`), and if it is still closed
+    // wait for the next tick rather than emit: a closed-gate emit is a
+    // `debug_assert!` panic in debug builds and a refused report in release
+    // (issue #1451, nightly `chaos_kill`).
+    let features = &ctx.edge.version().features;
+    features.update(&meta);
+    if !features.is_open(Gate::NodeCapacity) {
         proposed.clear();
         return;
     }

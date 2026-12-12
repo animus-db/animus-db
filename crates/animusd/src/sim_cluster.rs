@@ -5060,6 +5060,12 @@ impl SimCluster {
         self.shared.ctx(node).metrics_text()
     }
 
+    /// `node`'s request-latency histograms (ADR 0015's histogram amendment),
+    /// merged across its role sinks.
+    pub(crate) fn latency_snapshot(&self, node: u64) -> animus_env::metrics::LatencySnapshot {
+        self.shared.ctx(node).latency_snapshot()
+    }
+
     /// Run an admin HTTP-JSON request against `node`'s own `ClientCtx` (ADR
     /// 0061 rung H, C-08 PR 2) — [`SimClusterHandle::admin`]'s synchronous
     /// sibling, driven from a test's own `&mut self` call exactly like

@@ -12426,11 +12426,13 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         }
         let mut counters: BTreeMap<Metric, u64> = BTreeMap::new();
         let mut is_leader: i64 = 0;
+        let mut latency = animus_env::metrics::LatencySnapshot::default();
         for snap in &snaps {
             for (&metric, &value) in &snap.counters {
                 *counters.entry(metric).or_insert(0) += value;
             }
             is_leader = is_leader.max(snap.is_leader);
+            latency.merge(&snap.latency);
         }
         // Render in the same stable order as `MetricSnapshot::to_text`.
         let mut out = String::new();
@@ -12444,7 +12446,22 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         out.push_str("control_is_leader ");
         out.push_str(&is_leader.to_string());
         out.push('\n');
+        out.push_str(&latency.to_text());
         out
+    }
+
+    /// This node's request-latency histograms (ADR 0015 histogram
+    /// amendment), merged across the node's role sink(s) exactly like the
+    /// counters. Read live at call time.
+    pub(crate) fn latency_snapshot(&self) -> animus_env::metrics::LatencySnapshot {
+        let mut latency = animus_env::metrics::LatencySnapshot::default();
+        latency.merge(&self.control.metrics().snapshot().latency);
+        if let Some(data) = &self.data
+            && !data.raftkv_metrics.is_same_sink(self.control.metrics())
+        {
+            latency.merge(&data.raftkv_metrics.snapshot().latency);
+        }
+        latency
     }
 
     /// The same aggregated metrics as [`metrics_text`](Self::metrics_text), but as
