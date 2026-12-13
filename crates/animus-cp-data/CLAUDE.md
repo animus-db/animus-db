@@ -3670,6 +3670,20 @@ every decided record of the history (issue #1380, a design question). Lesson:
   `local_scan_kind*` wrappers read an error as empty and are for admin, tests
   and the TTL reaper only. Never serve a client from them.
 
+**Byte-capped client scans (D-6, `docs/resource-bounds.md` finding 4.3).**
+`RaftKvNode::linearizable_scan_capped` / `stale_scan_capped` /
+`linearizable_scan_kind_capped` / `try_local_scan_kind_capped` take a `max_bytes`
+and route through `scan_capped`, which walks the range with `ScanWindows` (a lazy
+stack of key-byte sub-ranges, refined while `approx_bytes_in_range` says a piece is
+over `SCAN_WINDOW_BYTES`, 1 MiB) and stops once `limit` rows are held or the
+collected key+value bytes exceed `max_bytes` (the crossing row is included). The
+uncapped scans are unchanged (still one `storage.scan` of the whole range; admin and
+tests only). A reply total over the cap means "possibly truncated"; the caller
+resumes after the last key. `MemoryEngine`'s default `approx_bytes_in_range`
+materializes (sim only; `LsmEngine` is metadata-only), so a sim test that measures
+engine reads wraps the engine and leaves `approx_bytes_in_range` uncounted
+(`tests/it/scan_byte_cap.rs`).
+
 ## Tablet force-new-configuration recovery (`host.rs`, ADR 0077 phase 2, issue #1273)
 
 `Reconciler::force_new_configuration(view, args)` plans (read-only) or, acknowledged,

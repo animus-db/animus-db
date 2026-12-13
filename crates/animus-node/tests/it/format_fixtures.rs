@@ -148,6 +148,7 @@ fn every_request() -> Vec<(&'static str, ClientRequest)> {
                 limit: Some(10),
                 reverse: true,
                 stale: false,
+                max_bytes: None,
             },
         ),
         ("ForceSeal", ClientRequest::ForceSeal { tablet: 4 }),
@@ -228,6 +229,7 @@ fn every_request() -> Vec<(&'static str, ClientRequest)> {
                 reverse: false,
                 table: "orders".into(),
                 stale: true,
+                max_bytes: None,
             },
         ),
         (
@@ -1322,4 +1324,143 @@ fn generate_fixture_client_frame_mrec_control_legacy() {
         path.display()
     );
     std::fs::write(&path, encode_mrec_control_legacy()).expect("write");
+}
+
+/// D-6 (`docs/resource-bounds.md` finding 4.3): the serving-side byte cap,
+/// `max_bytes` on `Scan` and `KindScan`. An optional, additive request field
+/// (skipped when `None`, so every existing frame, including `v1.bin`, is
+/// byte-identical; pinned by the Phase 1 fixture test above). Class: node-local
+/// in effect, no gate, because an older replica ignores the unknown field and
+/// the sender's truncation test is self-describing (reply total `> max_bytes`).
+/// Its own fixture; `v1.bin` is never edited.
+fn scan_max_bytes_messages() -> Vec<(&'static str, ClientRequest)> {
+    vec![
+        (
+            "Scan(max_bytes)",
+            ClientRequest::Scan {
+                start: b"a".to_vec(),
+                end: Some(b"z".to_vec()),
+                limit: Some(10),
+                reverse: true,
+                table: "orders".into(),
+                stale: false,
+                max_bytes: Some(4 << 20),
+            },
+        ),
+        (
+            "KindScan(max_bytes)",
+            ClientRequest::KindScan {
+                table: "orders".into(),
+                kind: 1,
+                start: b"a".to_vec(),
+                end: None,
+                limit: None,
+                reverse: false,
+                stale: true,
+                max_bytes: Some(4 << 20),
+            },
+        ),
+    ]
+}
+
+fn encode_scan_max_bytes() -> Vec<u8> {
+    let mut out = Vec::new();
+    for (_, r) in scan_max_bytes_messages() {
+        out.extend(encode_client_frame(&r).expect("encodes"));
+    }
+    out
+}
+
+#[test]
+fn scan_max_bytes_frames_are_byte_identical_to_the_fixture() {
+    let fixture = std::fs::read(fixtures_dir().join("v1-scan-max-bytes.bin"))
+        .expect("v1-scan-max-bytes.bin is checked in");
+    assert_eq!(
+        encode_scan_max_bytes(),
+        fixture,
+        "scan max_bytes frames drifted"
+    );
+    let frames = split_frames(&fixture);
+    let msgs = scan_max_bytes_messages();
+    assert_eq!(frames.len(), msgs.len());
+    for ((name, want), frame) in msgs.iter().zip(&frames) {
+        let got: ClientRequest = decode_client_frame(frame).expect("decodes");
+        assert_eq!(
+            encode_client_frame(&got).unwrap(),
+            encode_client_frame(want).unwrap(),
+            "{name}"
+        );
+        assert_eq!(want.required_gate(), Gate::Base, "{name}");
+        // Scan is a public request, KindScan an internal one: the field changes
+        // neither classification.
+        let surface = if matches!(want, ClientRequest::Scan { .. }) {
+            Surface::Public
+        } else {
+            Surface::Intra
+        };
+        assert_eq!(surface_of(want), surface, "{name}");
+    }
+}
+
+/// The compatibility claim in one test: a replica built before the field
+/// decodes a capped request (the unknown field is ignored, so it serves the
+/// whole range), and a capped request without the field (an older sender)
+/// decodes as uncapped.
+#[test]
+fn an_older_decoder_ignores_scan_max_bytes() {
+    #[derive(serde::Deserialize, Debug)]
+    #[allow(dead_code)]
+    enum OldScanShape {
+        Scan {
+            start: Vec<u8>,
+            end: Option<Vec<u8>>,
+            #[serde(default)]
+            limit: Option<usize>,
+            #[serde(default)]
+            reverse: bool,
+            table: String,
+            #[serde(default)]
+            stale: bool,
+        },
+    }
+    let capped = ClientRequest::Scan {
+        start: b"a".to_vec(),
+        end: None,
+        limit: None,
+        reverse: false,
+        table: "orders".into(),
+        stale: false,
+        max_bytes: Some(4 << 20),
+    };
+    let json = serde_json::to_value(&capped).expect("serializes");
+    let old: OldScanShape =
+        serde_json::from_value(json.clone()).expect("an N-1 decoder accepts it");
+    assert!(matches!(old, OldScanShape::Scan { .. }));
+
+    let mut uncapped = json;
+    uncapped["Scan"]
+        .as_object_mut()
+        .expect("struct variant")
+        .remove("max_bytes");
+    let back: ClientRequest = serde_json::from_value(uncapped).expect("decodes");
+    assert!(matches!(
+        back,
+        ClientRequest::Scan {
+            max_bytes: None,
+            ..
+        }
+    ));
+}
+
+/// Refuses to overwrite: run once.
+#[test]
+#[ignore = "fixture generator; run explicitly, never regenerates an existing fixture"]
+fn generate_fixture_client_frame_scan_max_bytes() {
+    let path = fixtures_dir().join("v1-scan-max-bytes.bin");
+    assert!(
+        !path.exists(),
+        "{} already exists; a format change is a new fixture",
+        path.display()
+    );
+    std::fs::write(&path, encode_scan_max_bytes()).expect("write");
 }
