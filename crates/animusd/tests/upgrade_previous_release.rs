@@ -123,6 +123,9 @@ fn current_bin() -> String {
 /// well inside it; the workload's clients do not retry, so a stall here means
 /// every node refused or timed out for this long).
 const STALL_BOUND: Duration = Duration::from_secs(30);
+/// While no write has been acknowledged for this long (and again every multiple
+/// of it) the stall tracker prints every node's live admin state.
+const STALL_DUMP_AFTER: Duration = Duration::from_secs(10);
 /// One roll step's `animus cluster roll wait` budget (the CLI default).
 const WAIT_TIMEOUT: &str = "5m";
 /// How long a SIGTERMed node may take to exit (a pod's grace period is 90 s).
@@ -775,9 +778,14 @@ async fn roll_scenario(
     // The longest stretch with no acknowledged write.
     let stall = {
         let sh = Arc::clone(&shared);
+        let admins: Vec<SocketAddr> = c.nodes.iter().map(|n| n.admin).collect();
+        let label = name.to_string();
         tokio::spawn(async move {
             let (mut last_ok, mut last_at) = (0u64, Instant::now());
             let mut worst = Duration::ZERO;
+            // Live admin state, captured while a stall is still going on (a
+            // stall seen only afterwards leaves nothing to look at, #1476).
+            let mut next_dump = STALL_DUMP_AFTER;
             while !sh.stop.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let ok = sh.stats.ok_writes.load(Ordering::Relaxed);
@@ -785,6 +793,22 @@ async fn roll_scenario(
                     worst = worst.max(last_at.elapsed());
                     last_ok = ok;
                     last_at = Instant::now();
+                    next_dump = STALL_DUMP_AFTER;
+                } else if last_at.elapsed() >= next_dump {
+                    next_dump += STALL_DUMP_AFTER;
+                    let t = sh.start.elapsed().as_secs_f64();
+                    let since = last_at.elapsed().as_secs();
+                    for (i, a) in admins.iter().enumerate() {
+                        for p in ["/admin/raft", "/admin/raftkv", "/admin/roll-health"] {
+                            let body = match http_get(*a, p, Duration::from_secs(3)).await {
+                                Ok((s, b)) => format!("{s} {}", clip(&b, 1500)),
+                                Err(e) => format!("error: {e:?}"),
+                            };
+                            eprintln!(
+                                "upgrade[{label}]: STALL t={t:.1}s (no ack for {since}s) n{i} {p}: {body}"
+                            );
+                        }
+                    }
                 }
             }
             worst.max(last_at.elapsed())
@@ -1321,6 +1345,63 @@ fn rfc3339_utc(secs: u64) -> String {
     )
 }
 
+/// The workload's op trace (`t=12.34s p1 via addr [..] -> <what>`, one line per
+/// non-200 answer) as counts per 5 s bucket and answer text: whether a stall was
+/// fast refusals (a `Busy`, a leaderless 503) or timeouts shows at a glance.
+/// Bounded to `max_lines` lines, the earliest buckets first.
+fn trace_digest(trace: &[String], max_lines: usize) -> Vec<String> {
+    let mut buckets: BTreeMap<(u64, String), usize> = BTreeMap::new();
+    for line in trace {
+        let Some(t) = line
+            .strip_prefix("t=")
+            .and_then(|r| r.split_once('s'))
+            .and_then(|(t, _)| t.parse::<f64>().ok())
+        else {
+            continue;
+        };
+        let what = line.split_once("-> ").map_or("?", |(_, w)| w);
+        *buckets
+            .entry(((t / 5.0) as u64 * 5, clip(what, 90)))
+            .or_default() += 1;
+    }
+    buckets
+        .into_iter()
+        .take(max_lines)
+        .map(|((b, what), n)| format!("trace t={b}..{}s x{n}: {what}", b + 5))
+        .collect()
+}
+
+/// A node log's WARN/ERROR lines other than the transaction-stage noise, as one
+/// line per distinct message (count, first and last timestamp): what a node
+/// complained about during a stall, in the job log. At most `max_lines` lines.
+fn log_warn_digest(log: &str, max_lines: usize) -> Vec<String> {
+    let mut seen: BTreeMap<String, (usize, String, String)> = BTreeMap::new();
+    for raw in log.lines() {
+        let line = strip_ansi(raw);
+        if !(line.contains(" WARN ") || line.contains(" ERROR "))
+            || TXN_LOG_PHRASES.iter().any(|p| line.contains(p))
+            || line.contains("TxnCommit arrived after")
+        {
+            continue;
+        }
+        let Some((ts, rest)) = line.split_once("Z ") else {
+            continue;
+        };
+        let ts = ts.rsplit('T').next().unwrap_or(ts).to_string();
+        let e = seen
+            .entry(clip(rest.trim(), 110))
+            .or_insert((0, ts.clone(), ts.clone()));
+        e.0 += 1;
+        e.2 = ts;
+    }
+    let mut v: Vec<_> = seen.into_iter().collect();
+    v.sort_by_key(|b| std::cmp::Reverse(b.1.0));
+    v.into_iter()
+        .take(max_lines)
+        .map(|(msg, (n, first, last))| format!("x{n} {first}..{last} {msg}"))
+        .collect()
+}
+
 /// A log line without its terminal colour escapes.
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1381,6 +1462,14 @@ async fn failure_digest(
             .collect::<Vec<_>>()
             .join(" ")
     ));
+
+    out.extend(trace_digest(&shared.trace.lock().expect("trace"), 40));
+    for i in 0..n {
+        let log = std::fs::read_to_string(c.log_path(i)).unwrap_or_default();
+        for line in log_warn_digest(&log, 12) {
+            out.push(format!("n{i} warn: {line}"));
+        }
+    }
 
     // Acked appends: value -> (key, ack time s, process).
     let mut acked: BTreeMap<u64, (u64, f64, u64)> = BTreeMap::new();
@@ -1613,4 +1702,37 @@ fn digest_formats_a_unix_time_as_utc() {
     assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
     assert_eq!(rfc3339_utc(1_784_000_000), "2026-07-14T03:33:20Z");
     assert_eq!(rfc3339_utc(1_791_936_000 + 3661), "2026-10-14T01:01:01Z");
+}
+
+#[test]
+fn trace_digest_buckets_refusals_by_time_and_text() {
+    let trace: Vec<String> = [
+        "t=12.10s p1 via 127.0.0.1:1 [Append] -> 400 ThrottlingException busy",
+        "t=13.90s p2 via 127.0.0.1:2 [Append] -> 400 ThrottlingException busy",
+        "t=21.00s p1 via 127.0.0.1:1 [Append] -> request timed out",
+        "garbage",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(
+        trace_digest(&trace, 10),
+        vec![
+            "trace t=10..15s x2: 400 ThrottlingException busy".to_string(),
+            "trace t=20..25s x1: request timed out".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn log_warn_digest_groups_by_message_and_skips_txn_noise() {
+    let log = "2026-12-13T02:47:01.100000Z  WARN animus_cp_data: a group stalled\n\
+               2026-12-13T02:47:09.500000Z  WARN animus_cp_data: a group stalled\n\
+               2026-12-13T02:47:03.000000Z  WARN animus_cp_data: raftkv: TxnStage blocked by x\n\
+               2026-12-13T02:47:04.000000Z  INFO animus_cp_data: fine\n";
+    assert_eq!(
+        log_warn_digest(log, 5),
+        vec![
+            "x2 02:47:01.100000..02:47:09.500000 WARN animus_cp_data: a group stalled".to_string()
+        ]
+    );
 }
