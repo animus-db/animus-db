@@ -147,6 +147,7 @@ async fn bare_kind_scan_is_refused() {
         limit: None,
         reverse: false,
         stale: false,
+        max_bytes: None,
     };
     animusd::write_frame(&mut stream, &request)
         .await

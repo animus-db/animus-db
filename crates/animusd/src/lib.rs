@@ -883,7 +883,14 @@ impl<E: Env> CpGroup<E> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
+        if let Some(m) = max_bytes {
+            return match self {
+                CpGroup::Lsm(n) => n.stale_scan_capped(start, end, limit, reverse, m).await,
+                CpGroup::Mem(n) => n.stale_scan_capped(start, end, limit, reverse, m).await,
+            };
+        }
         match (self, reverse) {
             (CpGroup::Lsm(n), false) => n.stale_scan(start, end, limit).await,
             (CpGroup::Lsm(n), true) => n.stale_scan_rev(start, end, limit).await,
@@ -909,7 +916,20 @@ impl<E: Env> CpGroup<E> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
+        if let Some(m) = max_bytes {
+            return match self {
+                CpGroup::Lsm(n) => {
+                    n.try_local_scan_kind_capped(kind, start, end, limit, reverse, m)
+                        .await
+                }
+                CpGroup::Mem(n) => {
+                    n.try_local_scan_kind_capped(kind, start, end, limit, reverse, m)
+                        .await
+                }
+            };
+        }
         match (self, reverse) {
             (CpGroup::Lsm(n), false) => n.try_local_scan_kind(kind, start, end, limit).await,
             (CpGroup::Lsm(n), true) => n.try_local_scan_kind_rev(kind, start, end, limit).await,
@@ -1106,6 +1126,51 @@ impl<E: Env> CpGroup<E> {
         match self {
             CpGroup::Lsm(n) => n.linearizable_scan_rev(start, end, limit).await,
             CpGroup::Mem(n) => n.linearizable_scan_rev(start, end, limit).await,
+        }
+    }
+
+    /// ReadIndex range scan with the serving-side byte cap (D-6). See
+    /// [`RaftKvNode::linearizable_scan_capped`].
+    async fn linearizable_scan_capped(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        match self {
+            CpGroup::Lsm(n) => {
+                n.linearizable_scan_capped(start, end, limit, reverse, max_bytes)
+                    .await
+            }
+            CpGroup::Mem(n) => {
+                n.linearizable_scan_capped(start, end, limit, reverse, max_bytes)
+                    .await
+            }
+        }
+    }
+
+    /// Kind-scoped ReadIndex scan with the serving-side byte cap (D-6). See
+    /// [`RaftKvNode::linearizable_scan_kind_capped`].
+    async fn linearizable_scan_kind_capped(
+        &self,
+        kind: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        match self {
+            CpGroup::Lsm(n) => {
+                n.linearizable_scan_kind_capped(kind, start, end, limit, reverse, max_bytes)
+                    .await
+            }
+            CpGroup::Mem(n) => {
+                n.linearizable_scan_kind_capped(kind, start, end, limit, reverse, max_bytes)
+                    .await
+            }
         }
     }
 
@@ -9206,15 +9271,23 @@ impl<E: Env> ClusterEdgeState<E> {
         env: &E,
         args: animus_cp_data::host::TabletRecoveryRequestArgs,
     ) -> Result<animus_cp_data::host::TabletRecoveryReport, String> {
-        let tx = self
+        let mut tx = self
             .tablet_recovery
             .lock()
             .expect("tablet_recovery poisoned")
             .clone()
             .ok_or_else(|| "this node runs no tablet host (no data role)".to_string())?;
         let (reply, rx) = futures::channel::oneshot::channel();
-        tx.unbounded_send(animus_cp_data::host::TabletRecoveryRequest { args, reply })
-            .map_err(|_| "this node's tablet host is not running".to_string())?;
+        tx.try_send(animus_cp_data::host::TabletRecoveryRequest { args, reply })
+            .map_err(|e| {
+                if e.is_full() {
+                    "this node's tablet host already has recovery requests in flight; retry \
+                     when they finish"
+                        .to_string()
+                } else {
+                    "this node's tablet host is not running".to_string()
+                }
+            })?;
         // The recovery waits for the group to stop (up to the reclaim stop
         // timeout) and fsyncs; give it that and some margin.
         let limit = animus_cp_data::host::RECLAIM_STOP_TIMEOUT + Duration::from_secs(20);
@@ -16339,7 +16412,7 @@ async fn handle_connection(
     let mut read_half = Rewindable::new(read_half);
     let frame_cap = match listener {
         ListenerKind::Client => CLIENT_LISTENER_FRAME_CAP,
-        ListenerKind::Intra => MAX_FRAME_LEN,
+        ListenerKind::Intra => INTRA_LISTENER_FRAME_CAP,
     };
     loop {
         let Some(request) =
@@ -16540,14 +16613,16 @@ async fn handle_request(
             reverse,
             table,
             stale,
+            max_bytes,
         } => match ctx
-            .cp_scan(
+            .cp_scan_page(
                 &table,
                 start,
                 end,
                 limit,
                 reverse,
                 ReadConsistency::from_consistent_read(!stale),
+                max_bytes,
             )
             .await
         {
@@ -20492,10 +20567,38 @@ pub async fn read_frame<T: DeserializeOwned, S: AsyncRead + Unpin>(
 }
 
 /// ADR 0080 section 5 (4.4): the inbound frame cap on the **client** listener,
-/// 16 MiB. The intra listener keeps [`MAX_FRAME_LEN`] (64 MiB), because forwarded
-/// batches and snapshot-adjacent frames legitimately exceed 16 MiB; a client
-/// request is bounded by the DynamoDB item and batch limits well below it.
+/// 16 MiB. A client request is bounded by the DynamoDB item and batch limits
+/// well below it.
 pub(crate) const CLIENT_LISTENER_FRAME_CAP: usize = 16 << 20;
+
+/// D-6 (`docs/resource-bounds.md` section 2): the inbound request-frame cap on
+/// the **intra** listener, 16 MiB (was [`MAX_FRAME_LEN`], 64 MiB).
+///
+/// What can legitimately arrive on this listener is a forwarded
+/// [`ClientRequest`], and every one of them is derived from something that
+/// first crossed an HTTP edge capped at `animus_node::http::MAX_BODY` (1 MiB)
+/// or is small by construction:
+///
+/// - a forwarded write (`Put`, `PutBatch`, `KindWriteItem`, `KindWriteBatch`,
+///   `Txn*`): at most the 1 MiB request body of items. `Vec<u8>` serializes
+///   as a JSON number array, at most 4 characters per byte (`255,`), so about
+///   4 MiB of frame for 1 MiB of raw bytes. Old images, index rows and the
+///   change record are **not** in the frame: the leader evaluates them
+///   (`KindWriteItem`/`KindWriteBatch`/`pending_kind_writes`), so there is no
+///   further multiplier;
+/// - an `MrecApply` batch: the shipper budgets `MREC_BATCH_BYTES` (1 MiB) of
+///   rows per frame plus at most one oversize row (400 KB), so about 5.6 MiB
+///   at the same 4x;
+/// - everything else (`Get`, `Scan`, `KindScan`, split/seal triggers, 2PC
+///   decisions, `ProposeSchema`) is a few KiB.
+///
+/// So the largest legitimate frame is about 6 MiB and 16 MiB leaves a 2.7x
+/// margin. Raft traffic, including `InstallSnapshot` chunks (64 KiB) and
+/// `AppendEntries`, does not use this listener: it rides the `Network` wire
+/// (`animus-env` `MAX_FRAME_PAYLOAD_LEN`). Responses are not subject to this
+/// cap (the requester reads them with [`read_frame`]); a scan reply is bounded
+/// by the serving-side byte cap ([`read_path::SCAN_RPC_MAX_BYTES`]).
+pub(crate) const INTRA_LISTENER_FRAME_CAP: usize = 16 << 20;
 
 /// [`read_frame`] with an explicit declared-length cap (never above
 /// [`MAX_FRAME_LEN`]); a longer frame is an `InvalidData` error before any
@@ -23806,6 +23909,8 @@ mod sim_cluster_roll_orchestrator;
 #[cfg(test)]
 mod sim_cluster_scale;
 #[cfg(test)]
+mod sim_cluster_scan_byte_cap;
+#[cfg(test)]
 mod sim_cluster_seal_races;
 /// Issue #1229: a split child relocated wholesale by directed Placing keeps
 /// its pre-split rows (`SimCluster`).
@@ -25135,25 +25240,42 @@ mod client_frame_cap_tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
-    /// ADR 0080 section 5 (4.4): a declared length past the cap is refused
-    /// before any allocation; the same length is fine under the intra cap.
+    /// ADR 0080 section 5 (4.4) and D-6: a declared length past either
+    /// listener's cap is refused before any allocation; a length at the cap is
+    /// admitted as a length (the read then waits for the body).
     #[tokio::test]
-    async fn a_frame_over_the_client_cap_is_refused_before_allocation() {
-        let len = (CLIENT_LISTENER_FRAME_CAP + 1) as u32;
-        let (mut tx, mut rx) = tokio::io::duplex(64);
-        tx.write_all(&len.to_be_bytes()).await.unwrap();
-        let r = read_frame_capped::<ClientRequest, _>(&mut rx, CLIENT_LISTENER_FRAME_CAP).await;
-        assert!(matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::InvalidData));
+    async fn a_frame_over_a_listener_cap_is_refused_before_allocation() {
+        for cap in [CLIENT_LISTENER_FRAME_CAP, INTRA_LISTENER_FRAME_CAP] {
+            let len = (cap + 1) as u32;
+            let (mut tx, mut rx) = tokio::io::duplex(64);
+            tx.write_all(&len.to_be_bytes()).await.unwrap();
+            let r = read_frame_capped::<ClientRequest, _>(&mut rx, cap).await;
+            assert!(matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::InvalidData));
 
-        // Under the intra cap the same prefix is accepted as a length (the read
-        // then waits for the body, so it times out instead of erroring).
-        let (mut tx, mut rx) = tokio::io::duplex(64);
-        tx.write_all(&len.to_be_bytes()).await.unwrap();
-        let r = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            read_frame_capped::<ClientRequest, _>(&mut rx, MAX_FRAME_LEN),
-        )
-        .await;
-        assert!(r.is_err(), "the intra cap admits it and waits for the body");
+            let (mut tx, mut rx) = tokio::io::duplex(64);
+            tx.write_all(&(cap as u32).to_be_bytes()).await.unwrap();
+            let r = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                read_frame_capped::<ClientRequest, _>(&mut rx, cap),
+            )
+            .await;
+            assert!(
+                r.is_err(),
+                "a length at the cap is admitted and waits for the body"
+            );
+        }
+    }
+
+    /// The intra cap is a deliberate, justified value: far below the transport
+    /// ceiling, and above the largest legitimate frame (about 6 MiB, see
+    /// [`INTRA_LISTENER_FRAME_CAP`]).
+    #[test]
+    fn the_intra_cap_is_between_the_largest_legitimate_frame_and_the_ceiling() {
+        const LARGEST_LEGITIMATE: usize = (1 << 20) * 4 + (1 << 20) * 4 + 400 * 1000 * 4;
+        const {
+            assert!(INTRA_LISTENER_FRAME_CAP > LARGEST_LEGITIMATE);
+            assert!(INTRA_LISTENER_FRAME_CAP < MAX_FRAME_LEN);
+            assert!(INTRA_LISTENER_FRAME_CAP >= CLIENT_LISTENER_FRAME_CAP);
+        }
     }
 }

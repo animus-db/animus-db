@@ -127,7 +127,7 @@ pub const SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
 /// *lagging* peer's traffic: an up-to-date peer's ordinary steady-state
 /// `AppendEntries` (one or a few fresh entries per propose) is far under
 /// this cap and unaffected.
-const MAX_APPEND_ENTRIES_BATCH: usize = 512;
+pub const MAX_APPEND_ENTRIES_BATCH: usize = 512;
 
 /// How many heartbeat intervals an `AppendEntries` carrying entries may go
 /// unacknowledged before the leader's heartbeat re-offers the tail from

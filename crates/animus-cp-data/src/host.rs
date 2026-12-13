@@ -1439,9 +1439,14 @@ pub struct TabletRecoveryRequest {
 }
 
 /// Sender half of the node's tablet-recovery mailbox.
-pub type TabletRecoveryTx = futures::channel::mpsc::UnboundedSender<TabletRecoveryRequest>;
+pub type TabletRecoveryTx = futures::channel::mpsc::Sender<TabletRecoveryRequest>;
 /// Receiver half, owned by the reconciler loop.
-pub type TabletRecoveryRx = futures::channel::mpsc::UnboundedReceiver<TabletRecoveryRequest>;
+pub type TabletRecoveryRx = futures::channel::mpsc::Receiver<TabletRecoveryRequest>;
+
+/// Capacity of the tablet-recovery mailbox (D-6, `docs/resource-bounds.md`):
+/// an operator action, one at a time in practice, so a small bound. A full
+/// mailbox refuses the request (the admin call fails, nothing queues).
+pub const TABLET_RECOVERY_MAILBOX: usize = 4;
 
 /// What a tablet recovery planned or did.
 #[derive(Debug, Clone)]
@@ -1468,7 +1473,7 @@ pub struct TabletRecoveryReport {
 /// receiver for the reconciler loop).
 #[must_use]
 pub fn tablet_recovery_channel() -> (TabletRecoveryTx, TabletRecoveryRx) {
-    futures::channel::mpsc::unbounded()
+    futures::channel::mpsc::channel(TABLET_RECOVERY_MAILBOX)
 }
 
 /// One tablet parked mid-teardown — see [`Reconciler::stopping`]'s doc.

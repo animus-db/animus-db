@@ -1316,6 +1316,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                 reverse,
                 table,
                 stale: true,
+                max_bytes,
             } => {
                 let tablet = self.tablet_for(&table, &start);
                 let requested = KeyRange::new(start.clone(), end.clone());
@@ -1325,7 +1326,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                     |g| g.scope_range().contains_range(&requested),
                     |group| async move {
                         match group
-                            .stale_scan(&start, end.as_deref(), limit, reverse)
+                            .stale_scan(&start, end.as_deref(), limit, reverse, max_bytes)
                             .await
                         {
                             Ok(p) => StaleServe::pairs(p),
@@ -1342,6 +1343,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                 reverse,
                 table,
                 stale: false,
+                max_bytes,
             } => {
                 let (tablet, leader) = match self.leader_for(self.tablet_for(&table, &start)) {
                     Ok(found) => found,
@@ -1358,7 +1360,9 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                     Ok(p) => p,
                     Err(e) => return ClientResponse::Error(e),
                 };
-                match Self::cp_scan_local(&leader, &start, end.as_deref(), limit, reverse).await {
+                match Self::cp_scan_local(&leader, &start, end.as_deref(), limit, reverse, max_bytes)
+                    .await
+                {
                     Ok(p) => {
                         let bytes: usize = p.iter().map(|(k, v)| k.len() + v.len()).sum();
                         self.throttle_postcharge_read(precharge, bytes, true);
@@ -1380,6 +1384,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                 limit,
                 reverse,
                 stale: true,
+                max_bytes,
             } => {
                 let tablet = self.tablet_for(&table, &start);
                 let requested = KeyRange::new(start.clone(), end.clone());
@@ -1389,7 +1394,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                     |g| g.scope_range().contains_range(&requested),
                     |group| async move {
                         match group
-                            .stale_scan_kind(kind, &start, end.as_deref(), limit, reverse)
+                            .stale_scan_kind(kind, &start, end.as_deref(), limit, reverse, max_bytes)
                             .await
                         {
                             Ok(p) => StaleServe::pairs(p),
@@ -1407,6 +1412,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                 limit,
                 reverse,
                 stale: false,
+                max_bytes,
             } => {
                 let (tablet, leader) = match self.leader_for(self.tablet_for(&table, &start)) {
                     Ok(found) => found,
@@ -1425,6 +1431,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                     end.as_deref(),
                     limit,
                     reverse,
+                    max_bytes,
                 )
                 .await
                 {

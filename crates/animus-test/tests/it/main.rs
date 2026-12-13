@@ -7,6 +7,7 @@ mod cycle_checker;
 mod export_import_fault_corpus;
 mod lsm_read_holds;
 mod negative_control;
+mod no_unbounded_channels;
 mod pitr_fault_corpus;
 mod raftkv_linearizable;
 mod s3_fault_corpus;
