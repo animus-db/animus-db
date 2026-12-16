@@ -85,6 +85,19 @@ log dump): call out breaking changes, deprecations, and any format-version
 bumps explicitly. The `release.yml` workflow reuses `git cliff --latest` as
 the GitHub release notes.
 
+**A tag without a changelog entry does not release.** The `verify` job of
+`release.yml` runs `scripts/check-changelog-entry.sh <version>` (version = the
+`Cargo.toml` version, no `v`) and fails the run, before anything is built or
+published, unless `CHANGELOG.md` has a non-empty `## [<version>]` section
+(`## [0.1.0] - 2026-01-02`; the date is optional). **Pre-releases are not
+exempt**: `0.1.0-rc.1` needs its own `## [0.1.0-rc.1]` section, because a
+pre-release is a published, installable artifact. `## [Unreleased]` never
+satisfies it, and a heading that is only a prefix of the version does not
+match. The release PR therefore renames/prepends the section (the `git cliff`
+command above) and the check can be run locally before tagging:
+`scripts/check-changelog-entry.sh X.Y.Z`. Its self-test
+(`scripts/check-changelog-entry.sh --self-test`) runs in CI's `lint` job.
+
 ## Release checklist
 
 1. **Green `main`.** All per-push gates, plus the latest nightly
@@ -120,11 +133,14 @@ the GitHub release notes.
    update the supported-platform matrix below if it changed; update
    `deploy/operator/` image tags if you pin them. Merge it (DCO sign-off
    required, no AI-attribution trailers).
+3a. **Changelog section present.** `scripts/check-changelog-entry.sh X.Y.Z`
+   passes on the release commit (see "Changelog" above); `release.yml` runs the
+   same check and refuses the tag otherwise.
 4. **Tag** the merge commit: `git tag -s vX.Y.Z[-pre] -m "vX.Y.Z[-pre]"` and
    push it. The tag must equal `v` + the `Cargo.toml` version; `release.yml`
    fails fast otherwise.
-5. **Watch the workflows**: `release.yml` (binaries, SBOM, signatures,
-   provenance, GitHub release) and `image.yml` (multi-arch images, cosign
+5. **Watch the workflows**: `release.yml` (changelog check, then the platform
+   gate, binaries, SBOM, signatures, provenance, GitHub release) and `image.yml` (multi-arch images, cosign
    signature, SBOM and provenance attestations). Both are triggered by the
    same tag.
 6. **Verify** the release as a consumer would (next section), on a machine
@@ -225,6 +241,22 @@ An emergency removal for a security reason may skip the window; the advisory
 and release notes say so.
 
 ## Supported platforms
+
+**The platform legs gate the release.** `release.yml` calls `e2e-kind.yml` as a
+reusable workflow (job `platform-e2e`, `workflow_call`, the mechanism `ci.yml`
+uses for `chaos`/`fuzz`) on every `v*` tag: the default-node-image `kind` e2e
+legs (plain, TLS, federation, S3, S3+TLS, encryption, webhook) and the
+Kubernetes 1.33 and 1.32 compat legs (`e2e-kind-k8s-compat`, which on a tag
+runs because the caller's event is `push`). The native arm64 build and
+smoke-run (`animusd --version`, `animus --version`) is the `build` matrix leg
+of the same workflow. Helm chart publication and the GitHub release job both
+`needs` `platform-e2e` and `build`, so a red platform leg means nothing is
+published by `release.yml`. A red leg is triaged, never retried past: fix
+forward with a new tag. Not covered: `image.yml` pushes the container images on
+the same tag independently of `platform-e2e` (it builds the same Dockerfile the
+e2e legs use, but is not blocked by them), so a tag whose e2e fails can still
+leave pushed images; the unreleased tag/version is the thing to not use. This
+whole path has not yet been run by a real tag.
 
 What is stated below is what the project builds, tests, and will take bug
 reports for. "Tested" names the CI that exercises it; anything else is
