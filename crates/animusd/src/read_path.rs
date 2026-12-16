@@ -14,6 +14,32 @@ use crate::{
     SCHEMA_POLL_INTERVAL, STALE_READ_FORWARD_TIMEOUT, SnapshotRead, decide,
 };
 
+/// The serving-side byte cap of one per-tablet `Query`/`Scan` RPC (D-6,
+/// `docs/resource-bounds.md` finding 4.3): the serving replica stops reading
+/// and shipping once it has collected more than this many key+value bytes
+/// (the row that crosses it is included). 4 MiB is the 1 MiB evaluated page
+/// (`MAX_QUERY_SCAN_PAGE_BYTES`, the AWS page size) plus headroom for rows the
+/// coordinator skips (tombstones, other indexes' rows) so a typical page is
+/// one RPC, while a tablet can never be made to materialize or ship more than
+/// about 4 MiB (plus one 400 KB row) per call. The page semantics are
+/// unchanged: the coordinator resumes from the last key when a reply is
+/// possibly truncated ([`scan_page_truncated`]).
+pub(crate) const SCAN_RPC_MAX_BYTES: usize = 4 << 20;
+
+/// The key+value bytes of a scan reply, the quantity the cap is stated in.
+pub(crate) fn scan_page_bytes(pairs: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    pairs.iter().map(|(k, v)| k.len() + v.len()).sum()
+}
+
+/// Whether a reply to a request carrying `max_bytes` may have been cut short
+/// by the cap: its total exceeds it. Self-describing, so it is also right
+/// for a replica that ignored the field (an older binary) and for a fan-out
+/// that stopped at a tablet that hit the cap. A false positive (a range that
+/// happened to end exactly at the cap) costs one empty follow-up scan.
+pub(crate) fn scan_page_truncated(pairs: &[(Vec<u8>, Vec<u8>)], max_bytes: usize) -> bool {
+    scan_page_bytes(pairs) > max_bytes
+}
+
 impl<E: Env, R: RelayClient> ClientCtx<E, R> {
     /// The local replica this node may serve an **eventually-consistent**
     /// read of `tablet` from (ADR 0055), or `None` if it may not.
@@ -319,6 +345,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>, String> {
         let Some(tablet) = self.tablet_for(table, start) else {
             return Ok(None);
@@ -333,7 +360,10 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                 return Ok(None);
             }
             let precharge = self.throttle_precharge_read(table, tablet, false)?;
-            let p = match group.stale_scan(start, end, limit, reverse).await {
+            let p = match group
+                .stale_scan(start, end, limit, reverse, max_bytes)
+                .await
+            {
                 Ok(p) => p,
                 Err(e) => {
                     // A failed scan is an error, never an empty page (issue
@@ -356,6 +386,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
             reverse,
             table: table.to_owned(),
             stale: true,
+            max_bytes,
         };
         match self.relay_stale_read(addr, request).await {
             ClientResponse::Pairs(p) => Ok(Some(p)),
@@ -371,6 +402,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
     ///
     /// `Ok(None)`/`Err` follow [`cp_scan_one_eventual`](Self::cp_scan_one_eventual)'s
     /// identical ADR 0065 §2 contract.
+    #[allow(clippy::too_many_arguments)] // one tablet's scan page, plus consistency and the byte cap
     async fn cp_scan_kind_one_eventual(
         &self,
         table: &str,
@@ -379,6 +411,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>, String> {
         let Some(tablet) = self.tablet_for(table, start) else {
             return Ok(None);
@@ -390,7 +423,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
             }
             let precharge = self.throttle_precharge_read(table, tablet, false)?;
             let p = match group
-                .stale_scan_kind(kind, start, end, limit, reverse)
+                .stale_scan_kind(kind, start, end, limit, reverse, max_bytes)
                 .await
             {
                 Ok(p) => p,
@@ -415,6 +448,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
             limit,
             reverse,
             stale: true,
+            max_bytes,
         };
         match self.relay_stale_read(addr, request).await {
             ClientResponse::Pairs(p) => {
@@ -708,6 +742,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let requested = KeyRange::new(start.to_vec(), end.map(<[u8]>::to_vec));
         if !leader.scope_range().contains_range(&requested) {
@@ -717,7 +752,11 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         }
         // Same range, same barrier either way — `reverse` only decides which
         // end of it `limit` keeps and what order the rows come back in.
-        let served = if reverse {
+        let served = if let Some(m) = max_bytes {
+            leader
+                .linearizable_scan_capped(start, end, limit, reverse, m)
+                .await
+        } else if reverse {
             leader.linearizable_scan_rev(start, end, limit).await
         } else {
             leader.linearizable_scan(start, end, limit).await
@@ -823,6 +862,13 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
     /// it) and merged — so the result is in token order, the only order a hash ring
     /// offers. A freshly created table has a single whole-ring tablet, so the loop
     /// runs once; a split table fans out across its halves.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the uncapped form: production callers use the `_page` form with the serving-side byte cap; tests drive this one"
+        )
+    )]
     pub(crate) async fn cp_scan(
         &self,
         table: &str,
@@ -831,6 +877,28 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         limit: Option<usize>,
         reverse: bool,
         consistency: ReadConsistency,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        self.cp_scan_page(table, start, end, limit, reverse, consistency, None)
+            .await
+    }
+
+    /// [`cp_scan`](Self::cp_scan) with the **serving-side byte cap** (D-6):
+    /// every tablet read stops once it has collected more than `max_bytes`
+    /// of key+value bytes (see [`RaftKvNode::linearizable_scan_capped`]), and
+    /// the fan-out stops at the first tablet that leaves the running total
+    /// above the cap. A returned total `> max_bytes` therefore means "the
+    /// range may not be exhausted": the caller resumes after the last key
+    /// ([`scan_page_truncated`]). `None` is the uncapped `cp_scan`.
+    #[allow(clippy::too_many_arguments)] // one scan's full shape plus the cap
+    pub(crate) async fn cp_scan_page(
+        &self,
+        table: &str,
+        start: Vec<u8>,
+        end: Option<Vec<u8>>,
+        limit: Option<usize>,
+        reverse: bool,
+        consistency: ReadConsistency,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         // The table's tablets overlapping [start, end), in token (range.start) order.
         // `end == None` is unbounded above (a whole-table scan).
@@ -885,9 +953,23 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
             }
             let remaining = limit.map(|l| l - out.len());
             out.extend(
-                self.cp_scan_one(table, sub_start, sub_end, remaining, reverse, consistency)
-                    .await?,
+                self.cp_scan_one(
+                    table,
+                    sub_start,
+                    sub_end,
+                    remaining,
+                    reverse,
+                    consistency,
+                    max_bytes,
+                )
+                .await?,
             );
+            // A tablet that stopped on the byte cap leaves the total above
+            // it; never move on to the next tablet then, or the rest of
+            // this one would be skipped.
+            if max_bytes.is_some_and(|m| scan_page_bytes(&out) > m) {
+                break;
+            }
         }
         if let Some(l) = limit {
             out.truncate(l);
@@ -899,6 +981,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
     /// [`cp_scan`](Self::cp_scan) calls per overlapping tablet). `start` resolves to
     /// exactly one tablet of `table`, so it routes/forwards like any other CP op.
     /// `end == None` is unbounded above (the last tablet of a whole-table scan).
+    #[allow(clippy::too_many_arguments)] // one tablet's scan page, plus consistency and the cap
     async fn cp_scan_one(
         &self,
         table: &str,
@@ -907,6 +990,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         limit: Option<usize>,
         reverse: bool,
         consistency: ReadConsistency,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         // ADR 0055: the cheap path, per tablet — a fan-out falls back only
         // for the sub-ranges no replica could serve, never wholesale.
@@ -915,7 +999,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         // "not served cheaply" fallback — see `cp_read`'s identical note.
         if consistency.is_eventual() {
             match self
-                .cp_scan_one_eventual(table, &start, end.as_deref(), limit, reverse)
+                .cp_scan_one_eventual(table, &start, end.as_deref(), limit, reverse, max_bytes)
                 .await
             {
                 Ok(Some(p)) => return Ok(p),
@@ -943,7 +1027,15 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                         },
                         None => None,
                     };
-                    match Self::cp_scan_local(&leader, &start, end.as_deref(), limit, reverse).await
+                    match Self::cp_scan_local(
+                        &leader,
+                        &start,
+                        end.as_deref(),
+                        limit,
+                        reverse,
+                        max_bytes,
+                    )
+                    .await
                     {
                         Ok(p) => {
                             let bytes: usize = p.iter().map(|(k, v)| k.len() + v.len()).sum();
@@ -961,6 +1053,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                         reverse,
                         table: table.to_owned(),
                         stale: false,
+                        max_bytes,
                     };
                     match self
                         .cp_forward(table, &start, addr, hinted, request, deadline)
@@ -1008,6 +1101,13 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
     /// `paginated_kind_examine_one`) now pages the same way a base/GSI
     /// `Query` does, rather than the `None`-always gap this used to have.
     #[allow(clippy::too_many_arguments)] // one kind-scoped Query's full shape
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the uncapped form: production callers use the `_page` form with the serving-side byte cap; tests drive this one"
+        )
+    )]
     pub(crate) async fn cp_scan_kind(
         &self,
         table: &str,
@@ -1018,6 +1118,24 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         reverse: bool,
         consistency: ReadConsistency,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        self.cp_scan_kind_page(table, kind, start, end, limit, reverse, consistency, None)
+            .await
+    }
+
+    /// [`cp_scan_kind`](Self::cp_scan_kind) with the serving-side byte cap
+    /// (see [`cp_scan_page`](Self::cp_scan_page)).
+    #[allow(clippy::too_many_arguments)] // one kind-scoped Query's full shape plus the cap
+    pub(crate) async fn cp_scan_kind_page(
+        &self,
+        table: &str,
+        kind: u8,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: Option<usize>,
+        reverse: bool,
+        consistency: ReadConsistency,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let start_tablet = self
             .tablet_for(table, &start)
             .ok_or_else(|| format!("no tablet owns the kind-scan start of table `{table}`"))?;
@@ -1027,8 +1145,17 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                  an LSI query is scoped to one partition"
             ));
         }
-        self.cp_scan_kind_one(table, kind, start, Some(end), limit, reverse, consistency)
-            .await
+        self.cp_scan_kind_one(
+            table,
+            kind,
+            start,
+            Some(end),
+            limit,
+            reverse,
+            consistency,
+            max_bytes,
+        )
+        .await
     }
 
     /// A **table-wide fan-out** of the kind-scoped scan (ADR 0041 §5) — the
@@ -1044,6 +1171,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
     /// no finite byte string can bound a kind scope's logical keyspace in
     /// general (see [`RaftKvNode::linearizable_scan_kind`]'s doc), so that
     /// bound is derived inside the primitive itself, not computed here.
+    #[allow(clippy::too_many_arguments)] // one tablet's scan page, plus consistency and the byte cap
     pub(crate) async fn cp_scan_kind_table(
         &self,
         table: &str,
@@ -1052,6 +1180,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         end: Option<Vec<u8>>,
         limit: Option<usize>,
         consistency: ReadConsistency,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         // The table's tablets overlapping [start, end), in token order — the
         // identical range math `cp_scan` uses (see that method's doc for the
@@ -1107,9 +1236,13 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                     remaining,
                     false,
                     consistency,
+                    max_bytes,
                 )
                 .await?,
             );
+            if max_bytes.is_some_and(|m| scan_page_bytes(&out) > m) {
+                break;
+            }
         }
         if let Some(l) = limit {
             out.truncate(l);
@@ -1136,11 +1269,20 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         limit: Option<usize>,
         reverse: bool,
         consistency: ReadConsistency,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         // ADR 0055/0065, per tablet — see `cp_scan_one`'s identical arm.
         if consistency.is_eventual() {
             match self
-                .cp_scan_kind_one_eventual(table, kind, &start, end.as_deref(), limit, reverse)
+                .cp_scan_kind_one_eventual(
+                    table,
+                    kind,
+                    &start,
+                    end.as_deref(),
+                    limit,
+                    reverse,
+                    max_bytes,
+                )
                 .await
             {
                 Ok(Some(p)) => return Ok(p),
@@ -1169,6 +1311,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                         end.as_deref(),
                         limit,
                         reverse,
+                        max_bytes,
                     )
                     .await
                     {
@@ -1189,6 +1332,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                         limit,
                         reverse,
                         stale: false,
+                        max_bytes,
                     };
                     match self
                         .cp_forward(table, &start, addr, hinted, request, deadline)
@@ -1237,6 +1381,7 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let requested = KeyRange::new(start.to_vec(), end.map(<[u8]>::to_vec));
         if !leader.scope_range().contains_range(&requested) {
@@ -1244,7 +1389,11 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
                 "scan window {requested:?} outside tablet's current range (stale routing, likely a split crossover); retry"
             ));
         }
-        let served = if reverse {
+        let served = if let Some(m) = max_bytes {
+            leader
+                .linearizable_scan_kind_capped(kind, start, end, limit, reverse, m)
+                .await
+        } else if reverse {
             leader
                 .linearizable_scan_kind_rev(kind, start, end, limit)
                 .await

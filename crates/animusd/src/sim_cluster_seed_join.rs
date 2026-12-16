@@ -284,13 +284,13 @@ fn join_and_get_id_with_role(
 }
 
 /// The `NodeAddrs` a self-minted `join_via_seed` claim always builds for
-/// `id` — the fixed "every address string is `id.to_string()`, role
+/// `id` — the fixed "every address string is `animus_node::sim_addr(id)`, role
 /// `\"combined\"`" convention `claim_join_identity_via_relay` uses
 /// (`sim_cluster.rs`). Reconstructed here rather than threaded out of
 /// `join_via_seed`'s own return value, since the convention is a stable,
 /// documented fact this module can rely on directly.
 fn joined_addrs(id: &NodeId) -> NodeAddrs {
-    let addr = id.to_string();
+    let addr = animus_node::sim_addr(id);
     NodeAddrs {
         internal: addr.clone(),
         client: addr.clone(),

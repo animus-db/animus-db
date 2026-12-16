@@ -6,6 +6,13 @@ owns `Metadata`: membership, the tablet map and replica sets, the schema
 catalog, the backup catalog, credentials. Losing a majority of its voters
 stops all metadata change. Conventions are in [README.md](README.md).
 
+> **Automated, first run pending.** `scripts/drill-kind.sh` legs `quorum-loss` (the recoverable
+> case) and `recover-control` (the permanent-loss case: dry run on every voter, pick the highest
+> last index, wipe the others' PVCs, run with `--acknowledge-data-loss` twice, start the survivor,
+> assert one voter and the schema catalog, regrow through the operator) run both on a real `kind`
+> cluster nightly (job `drills-kind`). The drill is "executed" once the first scheduled run is
+> green; until then the Maturity line below stands.
+
 ## Is there really no quorum?
 
 ```sh
@@ -130,8 +137,8 @@ Deployed under the Kubernetes operator, scale the `StatefulSet` to zero (or
 otherwise stop the pods), run the tool in a debug pod mounting the survivor's
 volume, and delete the other control voters' PVCs before scaling back up.
 
-The data-plane equivalent for a tablet group that lost its majority is not built
-(ADR 0077 phase 2); restore from backup/PITR.
+The data-plane equivalent for a tablet group that lost its majority is online and
+per group: [tablet-quorum-loss.md](tablet-quorum-loss.md) (ADR 0077 phase 2).
 
 If **no** control voter's directory survives, there is nothing to recover from:
 rebuild a new cluster and load data from your exports with `ImportTable`

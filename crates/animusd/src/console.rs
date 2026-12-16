@@ -141,7 +141,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let mut buf = Vec::new();
     loop {
-        let Some(request) = http::read_http_request(&mut stream, &mut buf).await? else {
+        let Some(request) = http::read_console_request(&mut stream, &mut buf).await? else {
             return Ok(()); // clean EOF
         };
         let keep_alive = request.keep_alive;

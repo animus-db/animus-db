@@ -953,6 +953,77 @@ async fn for_each_scan_chunk<S: StorageEngine>(
     }
 }
 
+/// Target size of one engine read window of a byte-capped scan (issue D-6,
+/// `docs/resource-bounds.md` finding 4.3): a range whose engine estimate
+/// exceeds this is split by [`scan_chunk_ranges`] (recursively) before it is
+/// read, so one `StorageEngine::scan` call never materializes much more than
+/// this, whatever the size of the tablet or of one hot partition.
+const SCAN_WINDOW_BYTES: u64 = 1 << 20;
+
+/// A lazy, ordered walk of `[start, end)` (physical keys) in engine read
+/// windows of about [`SCAN_WINDOW_BYTES`] each. `StorageEngine::scan` takes no
+/// limit, so a scan that wants only a prefix of a large range (a `Query`
+/// page, the first rows of a `Scan`) would otherwise read all of it. The
+/// walker splits by key bytes (`scan_chunk_ranges`), using the engine's cheap
+/// `approx_bytes_in_range` to decide whether a range needs splitting; the
+/// caller stops pulling windows once it has enough.
+struct ScanWindows {
+    /// A stack: the next window to read is the last element.
+    pending: Vec<(Vec<u8>, Vec<u8>)>,
+    reverse: bool,
+}
+
+impl ScanWindows {
+    fn new(start: Vec<u8>, end: Vec<u8>, reverse: bool) -> Self {
+        let pending = if start < end {
+            vec![(start, end)]
+        } else {
+            Vec::new()
+        };
+        Self { pending, reverse }
+    }
+
+    /// The next window's rows in walk order (descending for a reverse walk),
+    /// or `None` when the range is exhausted. A window may be empty.
+    async fn next<S: StorageEngine>(
+        &mut self,
+        storage: &S,
+    ) -> Result<Option<Vec<(Vec<u8>, animus_storage::VersionedValue)>>, animus_storage::StorageError>
+    {
+        while let Some((a, b)) = self.pending.pop() {
+            if storage.approx_bytes_in_range(&a, Some(&b)).await? > SCAN_WINDOW_BYTES {
+                let mut pieces = scan_chunk_ranges(&a, &b);
+                if pieces.len() > 1 {
+                    // The first piece to read must end up last on the stack.
+                    if !self.reverse {
+                        pieces.reverse();
+                    }
+                    self.pending.extend(pieces);
+                    continue;
+                }
+            }
+            let mut rows = storage.scan(&a, &b).await?;
+            if self.reverse {
+                rows.reverse();
+            }
+            return Ok(Some(rows));
+        }
+        Ok(None)
+    }
+}
+
+/// Which row flavour a byte-capped scan resolves (see
+/// [`RaftKvNode::scan_capped`]).
+#[derive(Clone, Copy)]
+enum CappedScanMode {
+    /// Base scope, intents resolved as a linearizable read does.
+    Base,
+    /// Base scope, intents resolved as an ADR 0055 eventual read does.
+    BaseStale,
+    /// A non-base kind scope (committed values only).
+    Kind(u8),
+}
+
 impl Default for StorageScope {
     fn default() -> Self {
         Self::whole()
@@ -6851,7 +6922,8 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
-        self.stale_scan_ordered(start, end, limit, false).await
+        self.stale_scan_ordered(start, end, limit, false, None)
+            .await
     }
 
     /// [`stale_scan`](Self::stale_scan)'s **descending** dual — the eventual
@@ -6867,7 +6939,7 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
-        self.stale_scan_ordered(start, end, limit, true).await
+        self.stale_scan_ordered(start, end, limit, true, None).await
     }
 
     /// Shared body of the two above — the eventual twin of
@@ -6881,7 +6953,15 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
+        if let Some(m) = max_bytes
+            && let Some(rows) = self
+                .scan_capped(CappedScanMode::BaseStale, start, end, limit, reverse, m)
+                .await?
+        {
+            return Ok(rows);
+        }
         let raw = self.raw_base_rows(start, end).await?;
         let pairs = self.stale_scan_rows(raw).await;
         Ok(Self::order_and_limit(pairs, limit, reverse))
@@ -7014,7 +7094,7 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
-        self.local_scan_kind_ordered(kind, start, end, limit, false)
+        self.local_scan_kind_ordered(kind, start, end, limit, false, None)
             .await
     }
 
@@ -7046,7 +7126,7 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
-        self.local_scan_kind_ordered(kind, start, end, limit, true)
+        self.local_scan_kind_ordered(kind, start, end, limit, true, None)
             .await
     }
 
@@ -7059,10 +7139,18 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
         let Some(scope) = self.kind_scopes.get(kind as usize) else {
             return Ok(Vec::new());
         };
+        if let Some(m) = max_bytes
+            && let Some(rows) = self
+                .scan_capped(CappedScanMode::Kind(kind), start, end, limit, reverse, m)
+                .await?
+        {
+            return Ok(rows);
+        }
         let raw: Vec<(Vec<u8>, animus_storage::VersionedValue)> = match end {
             Some(e) => {
                 self.storage
@@ -7729,7 +7817,8 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
-        self.local_scan_ordered(start, end, limit, false).await
+        self.local_scan_ordered(start, end, limit, false, None)
+            .await
     }
 
     /// [`local_scan`](Self::local_scan)'s **descending** dual: the same range,
@@ -7770,7 +7859,7 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
-        self.local_scan_ordered(start, end, limit, true).await
+        self.local_scan_ordered(start, end, limit, true, None).await
     }
 
     /// The shared body of [`local_scan`](Self::local_scan) and
@@ -7782,7 +7871,15 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
+        if let Some(m) = max_bytes
+            && let Some(rows) = self
+                .scan_capped(CappedScanMode::Base, start, end, limit, reverse, m)
+                .await?
+        {
+            return Ok(rows);
+        }
         let raw = self.raw_base_rows(start, end).await?;
         // ADR 0018 §2/PR3: filter out this crate's internal txn-record
         // marker keys and resolve every remaining row's value envelope
@@ -7792,6 +7889,178 @@ impl<E: Env, S: StorageEngine + 'static> RaftKvNode<E, S> {
         // requested slots.
         let pairs = self.resolve_scan_rows(raw, None).await;
         Ok(Self::order_and_limit(pairs, limit, reverse))
+    }
+
+    /// **Byte-capped scan** (D-6, `docs/resource-bounds.md` finding 4.3): the
+    /// rows of `[start, end)` of the base scope (or of kind scope `kind`) in
+    /// walk order (descending when `reverse`), reading the engine in windows
+    /// ([`ScanWindows`]) and **stopping once `limit` rows are collected or the
+    /// collected key+value bytes exceed `max_bytes`** (the row that crosses the
+    /// cap is included, so a scan always makes progress). A scan that stopped
+    /// on the byte cap is recognisable by its total: key+value bytes
+    /// `> max_bytes`; a caller that sees that must treat the range as **not
+    /// exhausted** and resume after the last returned key. Peak memory is the
+    /// result (`max_bytes` plus one row) plus one engine window.
+    ///
+    /// `Ok(None)` means the scope has no finite physical upper bound to walk
+    /// (only the un-prefixed `StorageScope::whole()`); the caller falls back
+    /// to the uncapped path.
+    async fn scan_capped(
+        &self,
+        mode: CappedScanMode,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>, animus_storage::StorageError> {
+        let scope = match mode {
+            CappedScanMode::Base | CappedScanMode::BaseStale => &self.scope,
+            CappedScanMode::Kind(kind) => match self.kind_scopes.get(kind as usize) {
+                Some(s) => s,
+                None => return Ok(Some(Vec::new())),
+            },
+        };
+        let physical_end = match end {
+            Some(e) => Some(scope.physical(e)),
+            None => scope.physical_bounds().1,
+        };
+        let Some(physical_end) = physical_end else {
+            return Ok(None);
+        };
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if limit == Some(0) {
+            return Ok(Some(out));
+        }
+        let mut bytes = 0usize;
+        let mut windows = ScanWindows::new(scope.physical(start), physical_end, reverse);
+        while let Some(raw) = windows.next(&self.storage).await? {
+            let rows: Vec<(Vec<u8>, animus_storage::VersionedValue)> = raw
+                .into_iter()
+                .filter_map(|(k, vv)| Some((scope.strip_in_range(&k)?.to_vec(), vv)))
+                .collect();
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = match mode {
+                CappedScanMode::Base => self.resolve_scan_rows(rows, None).await,
+                CappedScanMode::BaseStale => self.stale_scan_rows(rows).await,
+                CappedScanMode::Kind(kind) => rows
+                    .into_iter()
+                    .filter_map(|(logical, vv)| {
+                        if kind == KIND_BASE && txn::is_internal_key(&logical) {
+                            return None;
+                        }
+                        match txn::decode_envelope(&vv.value) {
+                            txn::Envelope::Committed(v) => Some((logical, v)),
+                            txn::Envelope::Intent { .. } => None,
+                        }
+                    })
+                    .collect(),
+            };
+            // `resolve_scan_rows` keeps the window's own order, which for a
+            // reverse walk is already descending (`ScanWindows::next`).
+            for (k, v) in pairs {
+                bytes = bytes.saturating_add(k.len() + v.len());
+                out.push((k, v));
+                if limit.is_some_and(|n| out.len() >= n) || bytes > max_bytes {
+                    return Ok(Some(out));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// [`linearizable_scan`](Self::linearizable_scan) /
+    /// [`linearizable_scan_rev`](Self::linearizable_scan_rev) with the
+    /// serving-side byte cap of [`scan_capped`](Self::scan_capped): the
+    /// replica never reads or ships more than about `max_bytes` of rows.
+    /// Same ReadIndex barrier and whole-span read-timestamp bump.
+    pub async fn linearizable_scan_capped(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        if !self.read_barrier().await {
+            return None;
+        }
+        let ts = self.read_serve_ts().await?;
+        let rows = self
+            .local_scan_ordered(start, end, limit, reverse, Some(max_bytes))
+            .await
+            .ok()?;
+        self.ts_cache.lock().expect("ts cache poisoned").bump(
+            start.to_vec(),
+            end.map(<[u8]>::to_vec),
+            ts,
+        );
+        Some(rows)
+    }
+
+    /// [`stale_scan`](Self::stale_scan) / [`stale_scan_rev`](Self::stale_scan_rev)
+    /// with the byte cap of [`scan_capped`](Self::scan_capped).
+    ///
+    /// # Errors
+    ///
+    /// As [`stale_scan`](Self::stale_scan).
+    pub async fn stale_scan_capped(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
+        self.stale_scan_ordered(start, end, limit, reverse, Some(max_bytes))
+            .await
+    }
+
+    /// [`linearizable_scan_kind`](Self::linearizable_scan_kind) /
+    /// [`linearizable_scan_kind_rev`](Self::linearizable_scan_kind_rev) with
+    /// the byte cap of [`scan_capped`](Self::scan_capped).
+    pub async fn linearizable_scan_kind_capped(
+        &self,
+        kind: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        if !self.read_barrier().await {
+            return None;
+        }
+        let ts = self.read_serve_ts().await?;
+        let rows = self
+            .local_scan_kind_ordered(kind, start, end, limit, reverse, Some(max_bytes))
+            .await
+            .ok()?;
+        self.ts_cache.lock().expect("ts cache poisoned").bump(
+            start.to_vec(),
+            end.map(<[u8]>::to_vec),
+            ts,
+        );
+        Some(rows)
+    }
+
+    /// The eventual (no-barrier) kind scan with the byte cap of
+    /// [`scan_capped`](Self::scan_capped): plain
+    /// [`try_local_scan_kind`](Self::try_local_scan_kind) semantics.
+    ///
+    /// # Errors
+    ///
+    /// The engine's own scan error.
+    pub async fn try_local_scan_kind_capped(
+        &self,
+        kind: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
+        self.local_scan_kind_ordered(kind, start, end, limit, reverse, Some(max_bytes))
+            .await
     }
 
     /// The raw, still-enveloped `(logical key, versioned value)` rows of this

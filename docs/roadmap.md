@@ -1816,8 +1816,9 @@ RPC; adds a request field, needs its own classification).
     thread/disk/WAL/SSTable-count/queue-gauge sampling with the pure
     `animus_test::soak` trend detector (unit-tested), and
     `.github/workflows/soak.yml` (short leg; non-required). **Not done:**
-    the 7-day run itself (dedicated hardware), the operator-on-`kind` leg,
-    reuse of `animus-bench`'s generator (it records latency, not an
+    the 7-day run itself (dedicated hardware), a first verified run of the
+    operator-on-`kind` leg (written 2026-12: `scripts/soak-kind.sh`, the
+    `kind` backend of the same driver; never run), reuse of `animus-bench`'s generator (it records latency, not an
     oracle-checkable history; the chaos recorder is used instead).
   - **(b) Real-cluster chaos (independent; L).** Process kill,
     network partition, clock skew, disk full, slow disk. On k8s via the
@@ -1874,7 +1875,7 @@ RPC; adds a request field, needs its own classification).
   - **(e) Operations runbook (independent; M).** `docs/runbook/`: node
     replace and decommission (ADR 0032 drain), control-plane quorum
     loss and the unsafe-recovery procedure (tool built for the control plane:
-    `animusd recover-control`, ADR 0077; tablet groups are phase 2), backup/restore and PITR drill (ADR 0059),
+    `animusd recover-control`, ADR 0077; tablet groups: `animus admin tablet-force-new-config`, ADR 0077 phase 2, issue #1273), backup/restore and PITR drill (ADR 0059),
     cert rotation (ADR 0064 section on restart-time `TlsConfig::load()`),
     encryption key rotation (ADR 0069), upgrade procedure per ADR 0073
     (whole-cluster and rolling, C-16 Phase 3 done), capacity planning

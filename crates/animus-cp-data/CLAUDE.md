@@ -3669,3 +3669,32 @@ every decided record of the history (issue #1380, a design question). Lesson:
   answer `None` on a scan error. The Vec-returning `local_scan*` /
   `local_scan_kind*` wrappers read an error as empty and are for admin, tests
   and the TTL reaper only. Never serve a client from them.
+
+**Byte-capped client scans (D-6, `docs/resource-bounds.md` finding 4.3).**
+`RaftKvNode::linearizable_scan_capped` / `stale_scan_capped` /
+`linearizable_scan_kind_capped` / `try_local_scan_kind_capped` take a `max_bytes`
+and route through `scan_capped`, which walks the range with `ScanWindows` (a lazy
+stack of key-byte sub-ranges, refined while `approx_bytes_in_range` says a piece is
+over `SCAN_WINDOW_BYTES`, 1 MiB) and stops once `limit` rows are held or the
+collected key+value bytes exceed `max_bytes` (the crossing row is included). The
+uncapped scans are unchanged (still one `storage.scan` of the whole range; admin and
+tests only). A reply total over the cap means "possibly truncated"; the caller
+resumes after the last key. `MemoryEngine`'s default `approx_bytes_in_range`
+materializes (sim only; `LsmEngine` is metadata-only), so a sim test that measures
+engine reads wraps the engine and leaves `approx_bytes_in_range` uncounted
+(`tests/it/scan_byte_cap.rs`).
+
+## Tablet force-new-configuration recovery (`host.rs`, ADR 0077 phase 2, issue #1273)
+
+`Reconciler::force_new_configuration(view, args)` plans (read-only) or, acknowledged,
+stops ONLY the target group (unregister, `shutdown`, wait `is_stopped`, close the
+stream; never `finish_teardown`'s erase), rewrites its WAL through
+`animus_control::recover::apply_target` (per-group file or the shared WAL), and clears
+the claim so the next tick re-hosts it. It runs on the reconciler loop's own task
+(a `TabletRecoveryRequest` through the mailbox `animusd` installs), so it cannot
+interleave with `tick`: no recovering mark is needed. The live-majority guard reads
+the survivor's recorded voters against `view.down`, NOT `Metadata`'s replica list
+(repair swaps dead replicas in `Metadata` while the Raft group still names them). A
+timed-out stop parks the node in `stopping` with `keep_files` so the sweep never
+erases. Order is WAL first, then the control-plane CAS (done by the admin handler in
+`animusd`). Corpus: `animusd` `sim_cluster_tablet_recovery`.

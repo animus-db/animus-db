@@ -127,7 +127,7 @@ pub const SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
 /// *lagging* peer's traffic: an up-to-date peer's ordinary steady-state
 /// `AppendEntries` (one or a few fresh entries per propose) is far under
 /// this cap and unaffected.
-const MAX_APPEND_ENTRIES_BATCH: usize = 512;
+pub const MAX_APPEND_ENTRIES_BATCH: usize = 512;
 
 /// How many heartbeat intervals an `AppendEntries` carrying entries may go
 /// unacknowledged before the leader's heartbeat re-offers the tail from
@@ -260,6 +260,14 @@ enum SnapshotResend {
 /// overlapping in-flight acks a genuinely still-converging transfer
 /// produces before either real progress or the next heartbeat arrives.
 const SNAPSHOT_ACK_RESEND_CAP: u32 = 8;
+
+/// Issue #1468: the heartbeat `Backoff` attempt count a chunk starts at when
+/// the ack handler has already shipped it (see `snapshot_chunk_for`). `3` is
+/// not a power of two, so the first heartbeat tick after the send is
+/// suppressed, and the next attempt (`4`) retransmits: the first retransmit
+/// of an unanswered fresh chunk comes on the second heartbeat tick, not the
+/// first, and the doubling schedule continues from there.
+const SNAPSHOT_FRESH_CHUNK_BACKOFF_START: u32 = 3;
 
 /// Ceiling on `SnapshotResend::Backoff`'s exponential thinning (the
 /// heartbeat tick's own schedule, `snapshot_chunk_for`'s own doc) — found
@@ -428,6 +436,8 @@ pub struct CampaignStats {
     /// Higher-term real `RequestVote`s ignored because this node was a leader
     /// holding its lease (ADR 0009's 2026-10-29 amendment).
     pub rv_ignored_lease: u64,
+    /// Refused by the dueling-candidate tie-break (issue #1471).
+    pub pv_refused_tie_break: u64,
     /// Real candidacies conceded by granting a pre-vote for a later term.
     pub candidacies_conceded: u64,
     /// Real elections started (term bumps).
@@ -1664,6 +1674,11 @@ pub struct RaftCore<C = MetaCommand, S = Metadata> {
     campaign_stats: CampaignStats,
     round_started_at: Nanos,
     round_window_ns: u64,
+    // Whether the current pre-vote round is the FIRST of its campaign attempt
+    // (the role going in was not already `PreCandidate`). The dueling-candidate
+    // tie-break in `handle_pre_vote` applies to a first round only, so it can
+    // delay a peer by at most one round and never livelock.
+    round_first: bool,
 
     // Applied state machine and the order commands were applied (for tests /
     // divergence checks). `applied` holds only the window since the last
@@ -1958,6 +1973,7 @@ where
             campaign_stats: CampaignStats::default(),
             round_started_at: Nanos(0),
             round_window_ns: 0,
+            round_first: false,
             metadata: S::default(),
             applied: Vec::new(),
             pending_apply: Vec::new(),
@@ -4727,7 +4743,44 @@ where
             ClusterCheck::Refused => false,
             ClusterCheck::Pending { .. } => last_log_index == 0 && last_log_term == 0,
         };
-        let granted = !has_live_leader && term >= self.current_term && log_ok && cluster_checked;
+        // Dueling-candidate tie-break (issue #1471). Two voters whose election
+        // timers lapse within one message latency of each other each hold a
+        // live pre-vote round for the same prospective term, and each grants
+        // the other (a pre-candidate has no vote lease): both win the
+        // pre-vote, both start a real election at the same term, and with two
+        // survivors of three the vote splits, so the term climbs by one per
+        // duel. The window is the message latency, not the election timeout, so
+        // a loaded node duels about 40% of the time (ADR 0078, cell 10's
+        // attempt statistics) and a group's term walks a geometric tail.
+        // Break the tie statically: while our own FIRST round for the same
+        // prospective term is still live, refuse a higher-id candidate whose
+        // log is not strictly more up to date than ours. The lower id then
+        // wins the pre-vote and the higher id's real vote follows. Liveness:
+        // the refusal applies to a first round only (a restarted round grants
+        // as before, so a lower id that cannot win delays the higher by one
+        // round, never forever); a live round only (a lapsed or deferred round,
+        // `campaign_hold`, still grants, so the ADR 0078 admitted-campaigner
+        // path is untouched); and never against a strictly better log.
+        // Responder-local and pre-vote-only (a pre-vote never moves a term or
+        // a vote), so the wire, the safety argument and mixed-version
+        // clusters are unchanged. ADR 0073 classification: L (node-local; a
+        // responder-side policy with no new message, field or persisted
+        // state), so no `Gate` and no fixture; an older binary that grants
+        // interoperates, it merely keeps the old duel probability.
+        let peer_log_better = last_log_term > self.last_log_term()
+            || (last_log_term == self.last_log_term() && last_log_index > self.last_log_index());
+        let tie_break_refuse = self.role == Role::PreCandidate
+            && self.round_first
+            && self.campaign_hold.is_none()
+            && now.0 < self.election_deadline.0
+            && term == self.current_term + 1
+            && candidate > self.id
+            && !peer_log_better;
+        let granted = !has_live_leader
+            && term >= self.current_term
+            && log_ok
+            && cluster_checked
+            && !tie_break_refuse;
         if granted && self.role == Role::Candidate {
             // ADR 0009 (2026-10-29 amendment): granting a pre-vote for a later
             // term while our own real candidacy is still unresolved (its
@@ -4752,6 +4805,8 @@ where
             self.campaign_stats.pv_refused_lease += 1;
         } else if !cluster_checked {
             self.campaign_stats.pv_refused_unchecked += 1;
+        } else if tie_break_refuse {
+            self.campaign_stats.pv_refused_tie_break += 1;
         } else {
             self.campaign_stats.pv_refused_term_or_log += 1;
         }
@@ -5423,6 +5478,27 @@ where
             });
         }
 
+        // Issue #1468: a chunk at a NONZERO offset of a different image than
+        // the one buffered (a base that moved mid-transfer: the leader's
+        // `snapshot_upto` restarts its send at offset 0 against the new image,
+        // but a late ack for the old image can re-seed its tracked offset
+        // past 0 before the next send) can never be appended. Acking the
+        // stale buffer's length told the leader this image was progressing at
+        // that offset, which it answered with the same unappendable chunk:
+        // every ack was then an exact duplicate of the last, ships nothing
+        // (#1362), and only the backed-off heartbeat retried, to the same
+        // end, so the catch-up stalled for good. Drop the stale buffer and
+        // ack offset 0, the "I hold nothing of this image" answer the leader
+        // already restarts from. A strictly OLDER image's late chunk is just
+        // ignored, as before: it must not destroy the newer image's progress.
+        if offset != 0
+            && let Some(inc) = &self.incoming_snapshot
+            && (inc.last_index != last_index || inc.total != total)
+            && last_index >= inc.last_index
+        {
+            self.incoming_snapshot = None;
+        }
+
         // Append only a chunk that lands exactly at our current end, keeping the
         // buffer contiguous (a reordered/duplicate chunk is ignored and re-driven
         // by the next ack's `next_offset`).
@@ -5989,6 +6065,7 @@ where
         }
         self.campaign_stats.rounds_started += 1;
         self.round_started_at = now;
+        self.round_first = self.role != Role::PreCandidate;
         self.role = Role::PreCandidate;
         // The election timer expired ⇒ we no longer believe in a live leader; drop
         // the hint so we will grant *others'* pre-votes this round too. Term and
@@ -7105,13 +7182,29 @@ where
             // A fresh record starts at attempt 0, which is never suppressed, so
             // it always proceeds to the send below that sets `last_sent` —
             // this cannot leave a record with neither field set.
-            let attempts = &mut self
-                .snapshot_send
-                .entry(peer.clone())
-                .or_default()
-                .heartbeat_attempts;
+            let rec = self.snapshot_send.entry(peer.clone()).or_default();
+            // Issue #1468: when the offset just moved and a chunk for it is
+            // ALREADY on the wire (the ack handler shipped it, which is how
+            // every chunk after the first goes out), this heartbeat tick is
+            // not a retransmit opportunity but a redundant duplicate: attempt
+            // `0` is that original send. Resending at once made every chunk
+            // that took longer than one tick to round-trip cross the wire
+            // again (and again at attempt `1`), and each duplicate costs a
+            // full encode, decode and ack, so a loaded node (round trip over
+            // the tick) shipped ~3x the bytes and slowed itself further.
+            // Count the original send as attempt `0` and give it
+            // one quiet tick (`SNAPSHOT_FRESH_CHUNK_BACKOFF_START`) before the
+            // first retransmit; loss recovery is unchanged beyond that
+            // delay. A chunk the heartbeat itself first ships (an initial
+            // offer, a restart) still goes out on attempt `0`.
+            let shipped_by_ack_path = rec.last_sent.map(|(o, _)| o) == Some(offset);
+            let attempts = &mut rec.heartbeat_attempts;
             if attempts.0 != offset {
-                *attempts = (offset, 0);
+                *attempts = if shipped_by_ack_path {
+                    (offset, SNAPSHOT_FRESH_CHUNK_BACKOFF_START)
+                } else {
+                    (offset, 0)
+                };
             }
             let n = attempts.1;
             attempts.1 = attempts.1.saturating_add(1);

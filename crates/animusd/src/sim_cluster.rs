@@ -567,6 +567,8 @@ fn preferred_leader_disabled() -> bool {
 /// genuinely cold node's `ctx.control.last_applied() == 0` window guards
 /// against in production.
 fn spawn_reconciler_loop(ctx: SimNodeCtx, mut reconciler: SimReconciler) {
+    // ADR 0077 phase 2: the mailbox the admin action reaches this loop by.
+    let mut recovery_rx = ctx.edge.install_tablet_recovery();
     ctx.env.clone().spawn_task(async move {
         let watch = ctx.control.metadata_watch();
         let mut last_seen = watch.latest();
@@ -577,7 +579,15 @@ fn spawn_reconciler_loop(ctx: SimNodeCtx, mut reconciler: SimReconciler) {
             let fallback = reconciler
                 .next_wake()
                 .map_or(RECONCILER_FALLBACK, |w| w.min(RECONCILER_FALLBACK));
-            let _ = futures::future::select(watch.changed(last_seen), env.sleep(fallback)).await;
+            let mut recovery_request = None;
+            {
+                use futures::StreamExt;
+                let timers = futures::future::select(watch.changed(last_seen), env.sleep(fallback));
+                match futures::future::select(Box::pin(timers), recovery_rx.next()).await {
+                    futures::future::Either::Right((req, _)) => recovery_request = req,
+                    futures::future::Either::Left(_) => {}
+                }
+            }
             // Coalesce: take the freshest observed index regardless of
             // which arm woke the loop, mirroring `tablet_host_reconciler_
             // loop`'s own identical comment.
@@ -604,6 +614,9 @@ fn spawn_reconciler_loop(ctx: SimNodeCtx, mut reconciler: SimReconciler) {
                 regions,
                 preferred_leader,
             };
+            if let Some(req) = recovery_request {
+                reconciler.force_new_configuration(&view, req).await;
+            }
             reconciler.tick(&view).await;
         }
     });
@@ -983,7 +996,7 @@ async fn claim_join_identity_via_relay<E: Env, R: RelayClient>(
             (0, Some(forced)) => forced.clone(),
             _ => NodeId::mint(env),
         };
-        let addr = candidate.to_string();
+        let addr = animus_node::sim_addr(&candidate);
         let addrs = NodeAddrs {
             internal: addr.clone(),
             client: addr.clone(),
@@ -2618,8 +2631,10 @@ impl SimCluster {
         // tables are simply "every node, by its own address" from the
         // start — no `route_sync_loop`/`intra_route_sync_loop` equivalent
         // is needed here.
-        let route: BTreeMap<NodeId, String> =
-            ids.iter().map(|id| (id.clone(), id.to_string())).collect();
+        let route: BTreeMap<NodeId, String> = ids
+            .iter()
+            .map(|id| (id.clone(), animus_node::sim_addr(id)))
+            .collect();
 
         // One private `MetricsHandle::recording()` sink per node (ADR 0061
         // rung H, C-08 PR 5 fix, a real latent bug this rung's own gate
@@ -3209,7 +3224,7 @@ impl SimCluster {
         let mut expected_active = BTreeSet::new();
         for n in 0..self.nodes as u64 {
             let id = nid(n);
-            let addr = id.to_string();
+            let addr = animus_node::sim_addr(&id);
             let role = self.roles[n as usize];
             let has_data = role.has_data();
             // ADR 0061 rung L, C-12 PR 3: the same 3-way role string
@@ -5047,6 +5062,12 @@ impl SimCluster {
         self.shared.ctx(node).metrics_text()
     }
 
+    /// `node`'s request-latency histograms (ADR 0015's histogram amendment),
+    /// merged across its role sinks.
+    pub(crate) fn latency_snapshot(&self, node: u64) -> animus_env::metrics::LatencySnapshot {
+        self.shared.ctx(node).latency_snapshot()
+    }
+
     /// Run an admin HTTP-JSON request against `node`'s own `ClientCtx` (ADR
     /// 0061 rung H, C-08 PR 2) — [`SimClusterHandle::admin`]'s synchronous
     /// sibling, driven from a test's own `&mut self` call exactly like
@@ -6617,7 +6638,7 @@ impl SimCluster {
         );
         let new_n = self.nodes as u64;
         let id = nid(new_n);
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
 
         // The CURRENT control quorum's own addresses — this fixture's
         // `SimRelayClient` addressing convention (`NodeId::to_string()`) is
@@ -6972,7 +6993,7 @@ impl SimCluster {
     pub(crate) fn grow_control(&mut self) -> u64 {
         let new_n = self.nodes as u64;
         let id = nid(new_n);
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
 
         // The CURRENT live control-bearing voter set — `self` is NOT in it
         // yet. This is both the fresh `RaftNode`'s own starting membership
@@ -7284,7 +7305,7 @@ impl SimCluster {
     pub(crate) fn grow_combined(&mut self) -> u64 {
         let new_n = self.nodes as u64;
         let id = nid(new_n);
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
 
         // The CURRENT live control-bearing voter set — `self` is NOT in it
         // yet. Both the fresh `RaftNode`'s own starting membership (a lone
@@ -8003,7 +8024,7 @@ impl SimCluster {
                 self.sim.seed()
             ),
         };
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
         let claim_addrs = NodeAddrs {
             internal: addr.clone(),
             client: addr.clone(),
@@ -8117,7 +8138,7 @@ impl SimCluster {
         discovered_intra_route: BTreeMap<NodeId, String>,
     ) -> u64 {
         let new_n = self.nodes as u64;
-        let addr = id.to_string();
+        let addr = animus_node::sim_addr(&id);
         let control_seed_addrs: Vec<String> = control_ids.iter().map(NodeId::to_string).collect();
 
         // Patch every EXISTING node's own route tables with the new node's

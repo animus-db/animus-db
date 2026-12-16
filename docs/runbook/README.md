@@ -38,7 +38,7 @@ the first checks, then points to the full procedure):
 [quorum-risk.md](quorum-risk.md), [control-plane-leader.md](control-plane-leader.md),
 [tablet-leaderless.md](tablet-leaderless.md), [replica-health.md](replica-health.md),
 [engine-recovery.md](engine-recovery.md), [txn-recovery.md](txn-recovery.md),
-[errors-5xx.md](errors-5xx.md), [throttling.md](throttling.md), [auth.md](auth.md),
+[errors-5xx.md](errors-5xx.md), [latency.md](latency.md), [throttling.md](throttling.md), [auth.md](auth.md),
 [network.md](network.md), [stream-backlog.md](stream-backlog.md),
 [disk-space.md](disk-space.md), [cert-expiry.md](cert-expiry.md);
 `node-down.md` is shared with the node alerts.
@@ -120,9 +120,11 @@ These are product gaps, found while writing the pages; they are listed so
 nobody discovers them during an incident.
 
 1. Control-plane quorum loss has an offline, data-losing recovery tool
-   (`animusd recover-control`, ADR 0077) that is proven in simulation but not
-   drilled on a real cluster; there is none yet for a tablet group
-   ([control-plane-quorum-loss.md](control-plane-quorum-loss.md)).
+   (`animusd recover-control`, ADR 0077) and a tablet group has an online,
+   acknowledged one (`animus admin tablet-force-new-config`); both are proven
+   in simulation but not drilled on a real cluster
+   ([control-plane-quorum-loss.md](control-plane-quorum-loss.md),
+   [tablet-quorum-loss.md](tablet-quorum-loss.md)).
 2. Disk-full on a WAL write is handled (named 503 `StorageFull`, self-recovery) but
    proven in simulation only; an LSM-engine ENOSPC is still unhandled and may leave a
    live-but-wedged process ([disk-full.md](disk-full.md)).

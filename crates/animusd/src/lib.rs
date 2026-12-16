@@ -883,7 +883,14 @@ impl<E: Env> CpGroup<E> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
+        if let Some(m) = max_bytes {
+            return match self {
+                CpGroup::Lsm(n) => n.stale_scan_capped(start, end, limit, reverse, m).await,
+                CpGroup::Mem(n) => n.stale_scan_capped(start, end, limit, reverse, m).await,
+            };
+        }
         match (self, reverse) {
             (CpGroup::Lsm(n), false) => n.stale_scan(start, end, limit).await,
             (CpGroup::Lsm(n), true) => n.stale_scan_rev(start, end, limit).await,
@@ -909,7 +916,20 @@ impl<E: Env> CpGroup<E> {
         end: Option<&[u8]>,
         limit: Option<usize>,
         reverse: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, animus_storage::StorageError> {
+        if let Some(m) = max_bytes {
+            return match self {
+                CpGroup::Lsm(n) => {
+                    n.try_local_scan_kind_capped(kind, start, end, limit, reverse, m)
+                        .await
+                }
+                CpGroup::Mem(n) => {
+                    n.try_local_scan_kind_capped(kind, start, end, limit, reverse, m)
+                        .await
+                }
+            };
+        }
         match (self, reverse) {
             (CpGroup::Lsm(n), false) => n.try_local_scan_kind(kind, start, end, limit).await,
             (CpGroup::Lsm(n), true) => n.try_local_scan_kind_rev(kind, start, end, limit).await,
@@ -1106,6 +1126,51 @@ impl<E: Env> CpGroup<E> {
         match self {
             CpGroup::Lsm(n) => n.linearizable_scan_rev(start, end, limit).await,
             CpGroup::Mem(n) => n.linearizable_scan_rev(start, end, limit).await,
+        }
+    }
+
+    /// ReadIndex range scan with the serving-side byte cap (D-6). See
+    /// [`RaftKvNode::linearizable_scan_capped`].
+    async fn linearizable_scan_capped(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        match self {
+            CpGroup::Lsm(n) => {
+                n.linearizable_scan_capped(start, end, limit, reverse, max_bytes)
+                    .await
+            }
+            CpGroup::Mem(n) => {
+                n.linearizable_scan_capped(start, end, limit, reverse, max_bytes)
+                    .await
+            }
+        }
+    }
+
+    /// Kind-scoped ReadIndex scan with the serving-side byte cap (D-6). See
+    /// [`RaftKvNode::linearizable_scan_kind_capped`].
+    async fn linearizable_scan_kind_capped(
+        &self,
+        kind: u8,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        match self {
+            CpGroup::Lsm(n) => {
+                n.linearizable_scan_kind_capped(kind, start, end, limit, reverse, max_bytes)
+                    .await
+            }
+            CpGroup::Mem(n) => {
+                n.linearizable_scan_kind_capped(kind, start, end, limit, reverse, max_bytes)
+                    .await
+            }
         }
     }
 
@@ -8350,6 +8415,11 @@ impl BoundDataNode {
         self
     }
 
+    /// The data-plane internal (Raft) listen address.
+    pub fn internal_addr(&self) -> SocketAddr {
+        self.internal_addr
+    }
+
     /// The address clients connect to.
     pub fn client_addr(&self) -> SocketAddr {
         self.client_addr
@@ -9153,6 +9223,11 @@ pub struct ClusterEdgeState<E: Env = DefaultEnv> {
     /// `hosting_ramp`). Lives here for the same zero-fan-out reason as
     /// `version`.
     hosting_ramp: animus_cp_data::host::HostingRampGauge,
+    /// The sender into this node's reconciler loop's tablet-recovery mailbox
+    /// (ADR 0077 phase 2, issue #1273): the admin action asks the loop that
+    /// owns the `Reconciler` to force-new-configuration recover one group.
+    /// `None` until the loop installs it (a control-only node never does).
+    tablet_recovery: Arc<Mutex<Option<animus_cp_data::host::TabletRecoveryTx>>>,
 }
 
 impl<E: Env> Default for ClusterEdgeState<E> {
@@ -9172,6 +9247,58 @@ impl<E: Env> ClusterEdgeState<E> {
             version: version_wiring::VersionState::default(),
             in_doubt_first_seen: Arc::new(Mutex::new(BTreeMap::new())),
             hosting_ramp: animus_cp_data::host::HostingRampGauge::default(),
+            tablet_recovery: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Install this node's tablet-recovery mailbox sender (called once where
+    /// the reconciler loop is assembled) and return the receiver half the
+    /// loop must drain.
+    pub(crate) fn install_tablet_recovery(&self) -> animus_cp_data::host::TabletRecoveryRx {
+        let (tx, rx) = animus_cp_data::host::tablet_recovery_channel();
+        *self
+            .tablet_recovery
+            .lock()
+            .expect("tablet_recovery poisoned") = Some(tx);
+        rx
+    }
+
+    /// Ask this node's reconciler loop to plan or apply a force-new-
+    /// configuration recovery of one tablet group (ADR 0077 phase 2).
+    /// `Err` is a refusal or a failure, already human-readable.
+    pub(crate) async fn request_tablet_recovery(
+        &self,
+        env: &E,
+        args: animus_cp_data::host::TabletRecoveryRequestArgs,
+    ) -> Result<animus_cp_data::host::TabletRecoveryReport, String> {
+        let mut tx = self
+            .tablet_recovery
+            .lock()
+            .expect("tablet_recovery poisoned")
+            .clone()
+            .ok_or_else(|| "this node runs no tablet host (no data role)".to_string())?;
+        let (reply, rx) = futures::channel::oneshot::channel();
+        tx.try_send(animus_cp_data::host::TabletRecoveryRequest { args, reply })
+            .map_err(|e| {
+                if e.is_full() {
+                    "this node's tablet host already has recovery requests in flight; retry \
+                     when they finish"
+                        .to_string()
+                } else {
+                    "this node's tablet host is not running".to_string()
+                }
+            })?;
+        // The recovery waits for the group to stop (up to the reclaim stop
+        // timeout) and fsyncs; give it that and some margin.
+        let limit = animus_cp_data::host::RECLAIM_STOP_TIMEOUT + Duration::from_secs(20);
+        match futures::future::select(rx, Box::pin(env.sleep(limit))).await {
+            futures::future::Either::Left((Ok(result), _)) => result,
+            futures::future::Either::Left((Err(_), _)) => {
+                Err("the tablet host dropped the recovery request".to_string())
+            }
+            futures::future::Either::Right(_) => Err(format!(
+                "the tablet host did not answer within {limit:?}; the recovery may still be running"
+            )),
         }
     }
 
@@ -12377,11 +12504,13 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         }
         let mut counters: BTreeMap<Metric, u64> = BTreeMap::new();
         let mut is_leader: i64 = 0;
+        let mut latency = animus_env::metrics::LatencySnapshot::default();
         for snap in &snaps {
             for (&metric, &value) in &snap.counters {
                 *counters.entry(metric).or_insert(0) += value;
             }
             is_leader = is_leader.max(snap.is_leader);
+            latency.merge(&snap.latency);
         }
         // Render in the same stable order as `MetricSnapshot::to_text`.
         let mut out = String::new();
@@ -12395,7 +12524,22 @@ impl<E: Env, R: RelayClient> ClientCtx<E, R> {
         out.push_str("control_is_leader ");
         out.push_str(&is_leader.to_string());
         out.push('\n');
+        out.push_str(&latency.to_text());
         out
+    }
+
+    /// This node's request-latency histograms (ADR 0015 histogram
+    /// amendment), merged across the node's role sink(s) exactly like the
+    /// counters. Read live at call time.
+    pub(crate) fn latency_snapshot(&self) -> animus_env::metrics::LatencySnapshot {
+        let mut latency = animus_env::metrics::LatencySnapshot::default();
+        latency.merge(&self.control.metrics().snapshot().latency);
+        if let Some(data) = &self.data
+            && !data.raftkv_metrics.is_same_sink(self.control.metrics())
+        {
+            latency.merge(&data.raftkv_metrics.snapshot().latency);
+        }
+        latency
     }
 
     /// The same aggregated metrics as [`metrics_text`](Self::metrics_text), but as
@@ -14764,6 +14908,20 @@ impl CpReconciler {
             CpReconciler::Mem(r) => r.fork_wake().await,
         }
     }
+
+    /// ADR 0077 phase 2 — see [`Reconciler::force_new_configuration`]'s doc;
+    /// answers the request on its own reply channel.
+    async fn force_new_configuration(
+        &mut self,
+        view: &MetadataView,
+        req: animus_cp_data::host::TabletRecoveryRequest,
+    ) {
+        let result = match self {
+            CpReconciler::Lsm(r) => r.force_new_configuration(view, &req.args).await,
+            CpReconciler::Mem(r) => r.force_new_configuration(view, &req.args).await,
+        };
+        let _ = req.reply.send(result);
+    }
 }
 
 /// How often [`tablet_host_reconciler_loop`] falls back to a plain poll when
@@ -14876,6 +15034,8 @@ const INPLACE_SPLIT_RECONCILE_INTERVAL: Duration = Duration::from_millis(50);
 /// release a data-only node's reconciler, ever.
 #[cfg(feature = "server")]
 async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconciler) {
+    // ADR 0077 phase 2: the mailbox the admin action reaches this loop by.
+    let mut recovery_rx = ctx.edge.install_tablet_recovery();
     let watch = ctx.control.metadata_watch();
     let mut last_seen = watch.latest();
     // ADR 0058 Train 2 rung 3 residue: whether the LAST snapshot this loop
@@ -14899,9 +15059,11 @@ async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconcile
         if let Some(wake) = reconciler.next_wake() {
             fallback = fallback.min(wake);
         }
+        let mut recovery_request = None;
         tokio::select! {
             _ = watch.changed(last_seen) => {}
             _ = tokio::time::sleep(fallback) => {}
+            req = futures::StreamExt::next(&mut recovery_rx) => { recovery_request = req; }
             // ADR 0058 Train 2 rung 4 layer 1: wake the instant ANY hosted
             // tablet's own apply task observes a local `SplitTablet` fork,
             // instead of waiting out this loop's own next scheduled tick
@@ -14950,6 +15112,9 @@ async fn tablet_host_reconciler_loop(ctx: ClientCtx, mut reconciler: CpReconcile
             regions,
             preferred_leader,
         };
+        if let Some(req) = recovery_request {
+            reconciler.force_new_configuration(&view, req).await;
+        }
         reconciler.tick(&view).await;
     }
 }
@@ -16247,7 +16412,7 @@ async fn handle_connection(
     let mut read_half = Rewindable::new(read_half);
     let frame_cap = match listener {
         ListenerKind::Client => CLIENT_LISTENER_FRAME_CAP,
-        ListenerKind::Intra => MAX_FRAME_LEN,
+        ListenerKind::Intra => INTRA_LISTENER_FRAME_CAP,
     };
     loop {
         let Some(request) =
@@ -16448,14 +16613,16 @@ async fn handle_request(
             reverse,
             table,
             stale,
+            max_bytes,
         } => match ctx
-            .cp_scan(
+            .cp_scan_page(
                 &table,
                 start,
                 end,
                 limit,
                 reverse,
                 ReadConsistency::from_consistent_read(!stale),
+                max_bytes,
             )
             .await
         {
@@ -18275,6 +18442,53 @@ pub async fn run_bound_node_with(
     .await
 }
 
+/// Like [`run_node_with_streams_and_pitr_snapshot_cadence`], but for an
+/// already-[`Node::bind`]-bound node (the bound-node dual). Test-support
+/// surface for `tests/dynamo_pitr_restore.rs`' bind-and-hold bring-up
+/// (issue #1433).
+///
+/// # Errors
+/// As [`run_node_with`].
+#[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bound_node_with_streams_and_pitr_snapshot_cadence(
+    bound: BoundNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    orphan_sweep_after: Duration,
+    stream_seal_knobs: StreamSealKnobs,
+    segment_store_config: SegmentStoreConfig,
+    stream_retention: Duration,
+    pitr_snapshot_cadence: Duration,
+) -> std::io::Result<Node> {
+    start_bound_node_with_streams_quiesce_and_ttl_sweep_interval(
+        bound,
+        config,
+        index,
+        backend,
+        orphan_sweep_after,
+        stream_seal_knobs,
+        segment_store_config,
+        stream_retention,
+        Duration::ZERO,
+        false,
+        None,
+        None,
+        None,
+        ttl_reaper::DEFAULT_TTL_SWEEP_INTERVAL,
+        BackupStoreConfig::default(),
+        pitr_snapshot_cadence,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
 /// Like [`run_node_with_streams_quiesce_and_backup_store`], but for an
 /// already-[`Node::bind`]-bound node (the bound-node dual, as
 /// [`run_bound_node_with`] is of [`run_node_with`]). Every knob this wrapper
@@ -18492,8 +18706,68 @@ pub async fn run_node_control_with_stores(
     // See `run_node_with_streams_quiesce_and_ttl_sweep_interval`'s matching
     // comment: the node's own identity must be `addrs.id`, not the unrelated
     // `config::node_id(index)` minting convention.
-    let bound = Node::bind_control(addrs.id.clone(), addrs, dir)
-        .await?
+    let bound = Node::bind_control(addrs.id.clone(), addrs, dir).await?;
+    run_bound_node_control_with_stores(
+        bound,
+        config,
+        index,
+        backend,
+        orphan_sweep_after,
+        segment_store_config,
+        backup_store_config,
+        stream_retention,
+        pitr_retention,
+    )
+    .await
+}
+
+/// Start an already-[`Node::bind_control`]-bound control-only node `index`
+/// of `config` with the default stores and retention: the bound-node dual
+/// of [`run_node_control`], for a test that binds every node (holding its
+/// listeners) before it assembles `config` from the bound addresses.
+///
+/// # Errors
+/// As [`run_node_control`].
+#[cfg(feature = "server")]
+pub async fn run_bound_node_control(
+    bound: BoundControlNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+) -> std::io::Result<Node> {
+    run_bound_node_control_with_stores(
+        bound,
+        config,
+        index,
+        backend,
+        DEFAULT_ORPHAN_SWEEP_AFTER,
+        SegmentStoreConfig::default(),
+        BackupStoreConfig::default(),
+        DEFAULT_STREAM_RETENTION,
+        pitr_janitor::DEFAULT_PITR_RETENTION,
+    )
+    .await
+}
+
+/// [`run_node_control_with_stores`] over an already-bound node (its
+/// innermost layer): applies `config`'s settings to `bound` and starts it.
+///
+/// # Errors
+/// As [`run_node_control`].
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "server")]
+pub async fn run_bound_node_control_with_stores(
+    bound: BoundControlNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    orphan_sweep_after: Duration,
+    segment_store_config: SegmentStoreConfig,
+    backup_store_config: BackupStoreConfig,
+    stream_retention: Duration,
+    pitr_retention: Duration,
+) -> std::io::Result<Node> {
+    let bound = bound
         .with_max_region_rtt(config.max_region_rtt())
         .with_repair_pacing(config.repair_pacing())
         .with_mrec(
@@ -18680,8 +18954,90 @@ pub async fn run_node_data_with_cluster_settings(
     // See `run_node_with_streams_quiesce_and_ttl_sweep_interval`'s matching
     // comment: the node's own identity must be `addrs.id`, not the unrelated
     // `config::node_id(index)` minting convention.
-    let bound = Node::bind_data(addrs.id.clone(), addrs, dir)
-        .await?
+    let bound = Node::bind_data(addrs.id.clone(), addrs, dir).await?;
+    run_bound_node_data_with_cluster_settings(
+        bound,
+        config,
+        index,
+        backend,
+        auto_split_bytes,
+        auto_split_change_rate,
+        auto_split_ops_rate,
+        quiesce_after,
+        heartbeat_batch,
+        stream_seal_knobs,
+        segment_store_config,
+        throttle_read_units,
+        throttle_write_units,
+        tablet_max_read_units,
+        tablet_max_write_units,
+        shared_wal,
+    )
+    .await
+}
+
+/// Start an already-[`Node::bind_data`]-bound data-only node `index` of
+/// `config` with [`run_node_data`]'s defaults: the bound-node dual of
+/// [`run_node_data`], for a test that binds every node (holding its
+/// listeners) before it assembles `config` from the bound addresses.
+///
+/// # Errors
+/// As [`run_node_data`].
+#[cfg(feature = "server")]
+pub async fn run_bound_node_data(
+    bound: BoundDataNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+) -> std::io::Result<Node> {
+    run_bound_node_data_with_cluster_settings(
+        bound,
+        config,
+        index,
+        backend,
+        None,
+        None,
+        None,
+        Duration::ZERO,
+        false,
+        StreamSealKnobs::default(),
+        SegmentStoreConfig::default(),
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
+/// [`run_node_data_with_cluster_settings`] over an already-bound node (its
+/// innermost layer).
+///
+/// # Errors
+/// As [`run_node_data`].
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "server")]
+pub async fn run_bound_node_data_with_cluster_settings(
+    bound: BoundDataNode,
+    config: &ClusterConfig,
+    index: usize,
+    backend: StorageBackend,
+    auto_split_bytes: Option<u64>,
+    auto_split_change_rate: Option<u64>,
+    auto_split_ops_rate: Option<u64>,
+    quiesce_after: Duration,
+    heartbeat_batch: bool,
+    stream_seal_knobs: StreamSealKnobs,
+    segment_store_config: SegmentStoreConfig,
+    throttle_read_units: Option<u64>,
+    throttle_write_units: Option<u64>,
+    tablet_max_read_units: Option<u64>,
+    tablet_max_write_units: Option<u64>,
+    shared_wal: bool,
+) -> std::io::Result<Node> {
+    let control_ids = config.control_ids();
+    let bound = bound
         .with_max_region_rtt(config.max_region_rtt())
         .with_campaign_max_inflight(config.campaign_max_inflight())
         .with_lag_stretch_max_x(config.lag_stretch_max_x())
@@ -20211,10 +20567,38 @@ pub async fn read_frame<T: DeserializeOwned, S: AsyncRead + Unpin>(
 }
 
 /// ADR 0080 section 5 (4.4): the inbound frame cap on the **client** listener,
-/// 16 MiB. The intra listener keeps [`MAX_FRAME_LEN`] (64 MiB), because forwarded
-/// batches and snapshot-adjacent frames legitimately exceed 16 MiB; a client
-/// request is bounded by the DynamoDB item and batch limits well below it.
+/// 16 MiB. A client request is bounded by the DynamoDB item and batch limits
+/// well below it.
 pub(crate) const CLIENT_LISTENER_FRAME_CAP: usize = 16 << 20;
+
+/// D-6 (`docs/resource-bounds.md` section 2): the inbound request-frame cap on
+/// the **intra** listener, 16 MiB (was [`MAX_FRAME_LEN`], 64 MiB).
+///
+/// What can legitimately arrive on this listener is a forwarded
+/// [`ClientRequest`], and every one of them is derived from something that
+/// first crossed an HTTP edge capped at `animus_node::http::MAX_BODY` (1 MiB)
+/// or is small by construction:
+///
+/// - a forwarded write (`Put`, `PutBatch`, `KindWriteItem`, `KindWriteBatch`,
+///   `Txn*`): at most the 1 MiB request body of items. `Vec<u8>` serializes
+///   as a JSON number array, at most 4 characters per byte (`255,`), so about
+///   4 MiB of frame for 1 MiB of raw bytes. Old images, index rows and the
+///   change record are **not** in the frame: the leader evaluates them
+///   (`KindWriteItem`/`KindWriteBatch`/`pending_kind_writes`), so there is no
+///   further multiplier;
+/// - an `MrecApply` batch: the shipper budgets `MREC_BATCH_BYTES` (1 MiB) of
+///   rows per frame plus at most one oversize row (400 KB), so about 5.6 MiB
+///   at the same 4x;
+/// - everything else (`Get`, `Scan`, `KindScan`, split/seal triggers, 2PC
+///   decisions, `ProposeSchema`) is a few KiB.
+///
+/// So the largest legitimate frame is about 6 MiB and 16 MiB leaves a 2.7x
+/// margin. Raft traffic, including `InstallSnapshot` chunks (64 KiB) and
+/// `AppendEntries`, does not use this listener: it rides the `Network` wire
+/// (`animus-env` `MAX_FRAME_PAYLOAD_LEN`). Responses are not subject to this
+/// cap (the requester reads them with [`read_frame`]); a scan reply is bounded
+/// by the serving-side byte cap ([`read_path::SCAN_RPC_MAX_BYTES`]).
+pub(crate) const INTRA_LISTENER_FRAME_CAP: usize = 16 << 20;
 
 /// [`read_frame`] with an explicit declared-length cap (never above
 /// [`MAX_FRAME_LEN`]); a longer frame is an `InvalidData` error before any
@@ -21948,6 +22332,7 @@ mod client_cancellation_tests {
             sleep(Duration::from_millis(50)).await;
         };
 
+        let leader_term = nodes[leader_idx].edge.local_cp(tablet).map(|g| g.term());
         // Strand the leader: kill the other two replicas so a *new*
         // propose on the leader is durably appended locally (`Accepted`)
         // but can never reach the 2-of-3 commit quorum it needs -- exactly
@@ -22020,7 +22405,30 @@ mod client_cancellation_tests {
         .await
         .expect("send put to stranded leader");
         sleep(Duration::from_millis(100)).await;
-        // Abandon the connection without ever reading a reply -- exactly
+        // Precondition (issue #1474): the stranding write must still be
+        // *stuck* -- unanswered -- when it is abandoned. If the leader
+        // answered it early (a stepped-down leader's `NotLeader`/forward
+        // error, a `Busy`, or a normal commit through a replica that was not
+        // really gone) the abandon is a between-requests EOF, which is by
+        // design never counted, and the 5s wait below would just burn its
+        // whole budget and blame the cancellation mechanism. Fail here, fast,
+        // naming what actually answered and the leader's own role and term.
+        let early = timeout(
+            Duration::from_millis(1),
+            crate::read_frame::<ClientResponse, _>(&mut stream),
+        )
+        .await;
+        if let Ok(reply) = early {
+            let group = nodes[leader_idx].edge.local_cp(tablet);
+            panic!(
+                "the stranding write was answered before it was abandoned (so there was nothing \
+                 to cancel): {reply:?}; survivor is_leader={:?} term={:?} (was term \
+                 {leader_term:?} when chosen)",
+                group.as_ref().map(|g| g.is_leader()),
+                group.as_ref().map(|g| g.term()),
+            );
+        }
+        // Abandon the connection without ever reading a reply        // Abandon the connection without ever reading a reply -- exactly
         // the scenario this mechanism exists for (a forwarder's own
         // `FORWARD_HOP_TIMEOUT`, or a plain client disconnect).
         stream.shutdown().await.ok();
@@ -23501,11 +23909,18 @@ mod sim_cluster_roll_orchestrator;
 #[cfg(test)]
 mod sim_cluster_scale;
 #[cfg(test)]
+mod sim_cluster_scan_byte_cap;
+#[cfg(test)]
 mod sim_cluster_seal_races;
 /// Issue #1229: a split child relocated wholesale by directed Placing keeps
 /// its pre-split rows (`SimCluster`).
 #[cfg(test)]
 mod sim_cluster_split_relocation;
+/// ADR 0077 phase 2 (issue #1273): force-new-configuration recovery of a
+/// tablet group that lost its voter majority (`SimCluster`, LSM). Knob
+/// `ANIMUS_TABLET_RECOVERY_SEEDS`.
+#[cfg(test)]
+mod sim_cluster_tablet_recovery;
 /// ADR 0065's own `SimEnv`-driven, virtual-time-only throttle-enforcement
 /// coverage, over the real `SimCluster` fixture — a sibling of
 /// `sim_cluster_corpus`, for the identical reason (needs `SimCluster`'s own
@@ -24374,6 +24789,11 @@ mod sim_cluster_control_growth;
 #[cfg(test)]
 mod sim_cluster_cp_plane;
 
+/// Regression for issue #1431: `SimCluster` addresses carry a `:port`, so
+/// a not-leader refusal's `leader_hint` survives `parse_not_leader_refusal`.
+#[cfg(test)]
+mod sim_cluster_leader_hint;
+
 /// Regression for issue #994: a retry budget exhausted on a transient (not
 /// a genuine capacity) refusal — a split-cutover freeze, or an exhausted
 /// forward chase still citing a transient last hop — must report
@@ -24820,25 +25240,42 @@ mod client_frame_cap_tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
-    /// ADR 0080 section 5 (4.4): a declared length past the cap is refused
-    /// before any allocation; the same length is fine under the intra cap.
+    /// ADR 0080 section 5 (4.4) and D-6: a declared length past either
+    /// listener's cap is refused before any allocation; a length at the cap is
+    /// admitted as a length (the read then waits for the body).
     #[tokio::test]
-    async fn a_frame_over_the_client_cap_is_refused_before_allocation() {
-        let len = (CLIENT_LISTENER_FRAME_CAP + 1) as u32;
-        let (mut tx, mut rx) = tokio::io::duplex(64);
-        tx.write_all(&len.to_be_bytes()).await.unwrap();
-        let r = read_frame_capped::<ClientRequest, _>(&mut rx, CLIENT_LISTENER_FRAME_CAP).await;
-        assert!(matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::InvalidData));
+    async fn a_frame_over_a_listener_cap_is_refused_before_allocation() {
+        for cap in [CLIENT_LISTENER_FRAME_CAP, INTRA_LISTENER_FRAME_CAP] {
+            let len = (cap + 1) as u32;
+            let (mut tx, mut rx) = tokio::io::duplex(64);
+            tx.write_all(&len.to_be_bytes()).await.unwrap();
+            let r = read_frame_capped::<ClientRequest, _>(&mut rx, cap).await;
+            assert!(matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::InvalidData));
 
-        // Under the intra cap the same prefix is accepted as a length (the read
-        // then waits for the body, so it times out instead of erroring).
-        let (mut tx, mut rx) = tokio::io::duplex(64);
-        tx.write_all(&len.to_be_bytes()).await.unwrap();
-        let r = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            read_frame_capped::<ClientRequest, _>(&mut rx, MAX_FRAME_LEN),
-        )
-        .await;
-        assert!(r.is_err(), "the intra cap admits it and waits for the body");
+            let (mut tx, mut rx) = tokio::io::duplex(64);
+            tx.write_all(&(cap as u32).to_be_bytes()).await.unwrap();
+            let r = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                read_frame_capped::<ClientRequest, _>(&mut rx, cap),
+            )
+            .await;
+            assert!(
+                r.is_err(),
+                "a length at the cap is admitted and waits for the body"
+            );
+        }
+    }
+
+    /// The intra cap is a deliberate, justified value: far below the transport
+    /// ceiling, and above the largest legitimate frame (about 6 MiB, see
+    /// [`INTRA_LISTENER_FRAME_CAP`]).
+    #[test]
+    fn the_intra_cap_is_between_the_largest_legitimate_frame_and_the_ceiling() {
+        const LARGEST_LEGITIMATE: usize = (1 << 20) * 4 + (1 << 20) * 4 + 400 * 1000 * 4;
+        const {
+            assert!(INTRA_LISTENER_FRAME_CAP > LARGEST_LEGITIMATE);
+            assert!(INTRA_LISTENER_FRAME_CAP < MAX_FRAME_LEN);
+            assert!(INTRA_LISTENER_FRAME_CAP >= CLIENT_LISTENER_FRAME_CAP);
+        }
     }
 }

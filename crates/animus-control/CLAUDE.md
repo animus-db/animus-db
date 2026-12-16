@@ -3330,14 +3330,18 @@ stays the literal `[1, 2]`. Cell: animusd `sim_cluster_mixed_version_corpus`
 `WalRecord::Hard` (term + `RECOVERY_TERM_JUMP`) and a config-bearing no-op
 `Append` naming the survivor as sole voter. No new format (ADR 0073), so no tag or
 fixture. `apply` needs a `DataLossAcknowledged` token and re-plans first
-(`PlanChanged` if the WAL moved). Generic over `RaftCore<C, S>` (tablet groups are
-phase 2) but only `CONTROL_WAL_FILE` is wired; the CLI is `animusd recover-control`
+(`PlanChanged` if the WAL moved). Generic over `RaftCore<C, S>` and over the WAL
+addressed (`WalTarget`: a plain file, or one tablet's records in the shared `SWL1` WAL
+via the live `SharedWal`, whole-file backup through `SharedWal::copy_file`,
+`plan_target`/`apply_target`; ADR 0077 phase 2, driven by `animus-cp-data`'s
+`Reconciler::force_new_configuration`); the control CLI is `animusd recover-control`
 (`crates/animusd/src/control_recover.rs`). A non-empty recovered WAL takes the
 `recovered` boot path, so the ADR 0009 genesis-vs-wiped cluster check never runs on
 the survivor. Stale un-wiped voters are fenced by the term jump plus `Removed`
 (`RaftNode::removed_by_leader`) but must still be wiped to be re-admitted. Tests:
 `tests/it/force_new_configuration.rs` (`ANIMUS_FORCE_RECOVER_SEEDS`, `ANIMUS_SEED`
 replay). Its restarts use `sim.stop` + fresh `RaftNode::start` on the retained engine.
+`tests/it/force_new_configuration_shared.rs` covers the shared-WAL target.
 
 ## Leader rebalance-plan cache (issue #1192, ADR 0029's 2026-10-11 amendment)
 
@@ -3560,3 +3564,28 @@ Lesson: `docs/lessons/code-patterns/2026-10-23-a-control-plane-install-must-hold
 ## `Gate::TxnSettled`, `MAX_SUPPORTED = 10` (issue #1380)
 
 The tenth gate (cluster version 10) guards the data-plane `TxnSettle`/`TxnReap` commands (`animus-cp-data`'s `gates.rs` row). `sim_versions.rs` has a `Release(10)` column and a `TxnSettled` row; literal-9 tests were moved to 10. ADR 0073's 2026-10-27 amendment.
+
+## Pre-vote dueling tie-break (issue #1471, ADR 0078's 2026-12-12 amendment)
+
+`handle_pre_vote` refuses a higher-id candidate's pre-vote for the same prospective term while this node's own
+FIRST live pre-vote round is running (`round_first`, no `campaign_hold`, deadline not lapsed) unless that
+candidate's log is strictly better; counter `CampaignStats.pv_refused_tie_break`. Without it two surviving
+pre-candidates of an RF3 group grant each other, both start a real election, split the vote and the term climbs.
+Class L (node-local, no wire or state change). Do not extend it to restarted rounds (that is the livelock
+guard) and keep the strictly-better-log exception. Tests: `tests/it/dueling_prevote.rs`. Pinned digests and
+seeds in `animus-cp-data`'s `election_backpressure_corpus.rs` (cell 12, controls c and f) depend on it.
+Lesson: `docs/lessons/code-patterns/2026-12-12-symmetric-pre-vote-grants-between-simultaneous-pre-candidates-duel.md`.
+
+## InstallSnapshot transfer gotchas (issue #1468)
+
+- Acks carry no image identity. A follower that gets a nonzero-offset chunk of a
+  newer image than its buffer must drop the buffer and ack offset 0
+  (`handle_install_snapshot`); echoing the stale buffer length is an exact
+  duplicate ack, which ships nothing (#1362), so the transfer wedges. Regression:
+  `install_snapshot.rs::a_stale_ack_after_the_base_moves_does_not_wedge_the_transfer`.
+- The heartbeat `Backoff` counts the ack path's send as attempt 0
+  (`SNAPSHOT_FRESH_CHUNK_BACKOFF_START`), so a chunk is not duplicated on the very
+  next tick. Regression: `heartbeat_does_not_duplicate_a_chunk_the_ack_path_just_shipped`.
+- `prod_liveness`'s "node2 snap=0 applied=0" does not mean nothing arrived: the
+  snapshot index moves only when the whole image installs.
+

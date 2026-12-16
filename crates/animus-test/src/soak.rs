@@ -227,6 +227,84 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     (n > 0).then(|| Duration::from_secs(n.saturating_mul(mult)))
 }
 
+/// The shell script the kind backend runs in a node's container
+/// (`kubectl exec <pod> -- sh -c <script>`) to read the same per-process series
+/// the bare backend reads from `/proc`: the animusd process is PID 1 (the
+/// operator's entrypoint `exec`s it), the data dir is `/var/lib/animus`. Only
+/// `cat`, `ls`, `wc` and `find`, which the `debian:bookworm-slim` runtime
+/// image has (it has no `curl`). Parsed by [`parse_pod_sample`].
+pub const POD_SAMPLE_SCRIPT: &str = "echo @status; cat /proc/1/status; \
+echo @fds; ls /proc/1/fd | wc -l; \
+echo @files; find /var/lib/animus -type f -printf '%s %f\\n' 2>/dev/null";
+
+/// Parse the output of [`POD_SAMPLE_SCRIPT`] into the soak series names
+/// (`rss_bytes`, `threads`, `fds`, `data_bytes`, `wal_bytes`, `sst_files`). A
+/// section that is absent or malformed contributes no series (never a zero), so
+/// a truncated exec shows as a missing sample, not as a collapse to 0.
+#[must_use]
+pub fn parse_pod_sample(out: &str) -> Vec<(&'static str, f64)> {
+    let mut row = Vec::new();
+    let (mut section, mut fds_seen) = ("", false);
+    let (mut total, mut wal, mut sst, mut files_seen) = (0u64, 0u64, 0u64, false);
+    for line in out.lines() {
+        match line.trim_end() {
+            "@status" | "@fds" | "@files" => {
+                section = &line.trim_end()[1..];
+                files_seen |= section == "files";
+                continue;
+            }
+            _ => {}
+        }
+        match section {
+            "status" => {
+                let kb = |f: &str| -> Option<f64> {
+                    line.strip_prefix(f)?
+                        .trim_start_matches(':')
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                };
+                if let Some(v) = kb("VmRSS") {
+                    row.push(("rss_bytes", v * 1024.0));
+                } else if let Some(v) = kb("Threads") {
+                    row.push(("threads", v));
+                }
+            }
+            "fds" => {
+                if let Ok(n) = line.trim().parse::<u64>()
+                    && !fds_seen
+                {
+                    fds_seen = true;
+                    // `ls /proc/1/fd` lists the descriptors including the one
+                    // `ls` itself holds open while reading the directory.
+                    row.push(("fds", n.saturating_sub(1) as f64));
+                }
+            }
+            "files" => {
+                if let Some((size, name)) = line.split_once(' ')
+                    && let Ok(size) = size.parse::<u64>()
+                {
+                    total += size;
+                    if name.contains("wal") {
+                        wal += size;
+                    }
+                    if name.contains("sst-") {
+                        sst += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if files_seen {
+        row.push(("data_bytes", total as f64));
+        row.push(("wal_bytes", wal as f64));
+        row.push(("sst_files", sst as f64));
+    }
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +459,29 @@ mod tests {
         assert_eq!(parse_duration("x"), None);
         assert_eq!(parse_duration("5w"), None);
         assert_eq!(parse_duration(""), None);
+    }
+    #[test]
+    fn parses_a_pod_sample() {
+        let out = "@status\nName:\tanimusd\nVmRSS:\t  20480 kB\nThreads:\t17\n@fds\n43\n\
+@files\n1024 wal-000001\n2048 sst-000007\n4096 sst-000008\n10 MANIFEST\n";
+        let row: std::collections::BTreeMap<_, _> = parse_pod_sample(out).into_iter().collect();
+        assert_eq!(row["rss_bytes"], 20480.0 * 1024.0);
+        assert_eq!(row["threads"], 17.0);
+        assert_eq!(row["fds"], 42.0);
+        assert_eq!(row["data_bytes"], 7178.0);
+        assert_eq!(row["wal_bytes"], 1024.0);
+        assert_eq!(row["sst_files"], 2.0);
+    }
+
+    #[test]
+    fn truncated_pod_sample_yields_no_zeroes() {
+        // exec cut off after the status section: no fds, no file series.
+        let row = parse_pod_sample("@status\nVmRSS: 8 kB\n");
+        assert_eq!(row, vec![("rss_bytes", 8192.0)]);
+        assert!(parse_pod_sample("").is_empty());
+        assert!(parse_pod_sample("@fds\nnot-a-number\n").is_empty());
+        // an empty data dir is a real zero, not a missing section
+        let row = parse_pod_sample("@files\n");
+        assert!(row.contains(&("sst_files", 0.0)));
     }
 }

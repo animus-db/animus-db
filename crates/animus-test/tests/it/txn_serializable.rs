@@ -162,19 +162,27 @@ type Node = RaftKvNode<SimEnv, CorpusEngine>;
 enum EngineTier {
     /// `MemoryEngine`: keeps every MVCC version forever. Every original cell.
     Memory,
-    /// `LsmEngine<SimEnv>` with tiny flush/compaction thresholds and the
-    /// production-default `tombstone_grace_versions` — the engine `animusd`
-    /// actually runs, whose compaction GC discards MVCC history about a
-    /// millisecond of HLC time behind the newest write. A `MemoryEngine`-only
+    /// `LsmEngine<SimEnv>` with tiny flush/compaction thresholds and an
+    /// aggressive `tombstone_grace_versions` (about 1 ms of HLC, see
+    /// [`compacting_lsm_options`]) so its compaction GC discards MVCC history
+    /// right behind the newest write. A `MemoryEngine`-only
     /// corpus could never see a protocol step that silently depends on that
     /// history (an aborted intent's restore once did: acked writes lost).
     LsmCompacting,
 }
 
 /// `LsmOptions` for [`EngineTier::LsmCompacting`]: flush and compact after a
-/// handful of small writes; the GC grace stays at the production default.
+/// handful of small writes, with the GC grace pinned to
+/// `1 << 20` versions (about 1 ms of HLC). `LsmOptions::default()`
+/// grew a 5 s time grace (issue #1206) after this tier was written, and with
+/// it the scenario windows (a few seconds) no longer outlast the grace, so the
+/// tier stopped GC-ing the version below an intent and stayed green with the
+/// abort-restore fix reverted. The pinned grace restores the tier's bite; the
+/// production-default grace is covered by `animus-cp-data`
+/// `txn_abort_restore_history` (a burst longer than 5 s).
 fn compacting_lsm_options() -> LsmOptions {
     LsmOptions {
+        tombstone_grace_versions: 1 << 20,
         flush_threshold_bytes: 512,
         compaction_trigger: 2,
         target_table_bytes: 2048,

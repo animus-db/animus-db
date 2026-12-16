@@ -169,13 +169,14 @@ pub(crate) async fn table_has_items<E: Env, R: RelayClient>(
     let mut cursor: Vec<u8> = Vec::new();
     loop {
         let rows = ctx
-            .cp_scan(
+            .cp_scan_page(
                 table,
                 cursor.clone(),
                 None,
                 Some(EMPTY_CHECK_PAGE),
                 false,
                 ReadConsistency::Strong,
+                Some(crate::read_path::SCAN_RPC_MAX_BYTES),
             )
             .await
             .map_err(|e| internal(&format!("scanning table `{table}` for emptiness: {e}")))?;
@@ -184,7 +185,9 @@ pub(crate) async fn table_has_items<E: Env, R: RelayClient>(
                 return Ok(true);
             }
         }
-        if rows.len() < EMPTY_CHECK_PAGE {
+        if rows.len() < EMPTY_CHECK_PAGE
+            && !crate::read_path::scan_page_truncated(&rows, crate::read_path::SCAN_RPC_MAX_BYTES)
+        {
             return Ok(false);
         }
         let mut next = rows.last().expect("a full page is non-empty").0.clone();

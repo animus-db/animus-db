@@ -1,6 +1,8 @@
 # Game-day drill checklist (kind)
 
-**STATUS: NOT EXECUTED.** This checklist was written in a sandbox that cannot run `kind`
+**STATUS: AUTOMATED, FIRST RUN PENDING.** Drills 1-6, 10 and 11 are now automated by `scripts/drill-kind.sh` (job `drills-kind`, `.github/workflows/drills-kind.yml`, nightly and `workflow_dispatch`); see "Automation status" below. "Executed" becomes true once the first scheduled run is green and its record is entered in the table at the bottom. Until then:
+
+**NOT EXECUTED.** This checklist was written in a sandbox that cannot run `kind`
 (no `CAP_SYS_RESOURCE`, see `crates/animus-operator/CLAUDE.md`'s e2e section). No item
 below has been run on `kind`. **Executing it once is an outstanding criterion (E-9)**, and
 every "expected" result is a prediction from code, not an observation. Record the first
@@ -47,10 +49,10 @@ ordinals 3 and 4 exist.
 |---|---|---|---|---|
 | 1 | Kill a data pod | `kubectl delete pod e2e-3` | pod returns with its PVC; no acked write lost; a brief 5xx burst; if back within about 5.5 s no data movement, else replicas re-planned; `AnimusMemberDeclaredDown` fires | [node-down.md](node-down.md) |
 | 2 | Kill the control leader's pod | find leader via `/admin/raft`, delete the pod | new leader within seconds; DDL (`CreateTable`) works after; no data loss | [control-plane-leader.md](control-plane-leader.md) |
-| 3 | Lose control quorum | delete 2 of 3 voter pods and hold them down (cordon their node or scale the node pool) | all pods `NotReady` after 3 election timeouts, client Service loses endpoints (prediction from code); data plane reachable by port-forward; recover by bringing the pods back | [control-plane-quorum-loss.md](control-plane-quorum-loss.md) |
+| 3 | Lose control quorum | delete 2 of 3 voter pods and hold them down (cordon their node or scale the node pool) | `/admin/health` 503 after 3 election timeouts but `/admin/ready` stays 200 and pods stay `Ready`, so the client Service keeps its endpoints (issue #1274; the earlier "all pods NotReady" prediction was stale); DDL refused; recover by bringing the pods back | [control-plane-quorum-loss.md](control-plane-quorum-loss.md) |
 | 4 | Lose a volume | delete pod `e2e-4` and its PVC | follow the Kubernetes section; confirm the replacement rejoins and the tablet statuses return to `healthy` | [node-replace.md](node-replace.md) |
 | 5 | Lose a control voter's volume | as 4 on `e2e-2` | verify the operator re-adds the voter by itself; check #667 behaviour | [node-replace.md](node-replace.md) |
-| 6 | Scale down | `kubectl patch animuscluster e2e --type merge -p '{"spec":{"nodes":4}}'` | **tests the suspected scale-down defect** (drain posted to a data-only pod returns 409): expect `DrainFailed` | [node-decommission.md](node-decommission.md) |
+| 6 | Scale down | `kubectl patch animuscluster e2e --type merge -p '{"spec":{"nodes":4}}'` | scale-down drains highest ordinal first on the control leader (issue #1177 fixed the old 409 defect): expect the pod gone and its member `absent`, no `DrainFailed` | [node-decommission.md](node-decommission.md) |
 | 7 | Network partition | `NetworkPolicy` or `tc netem` isolating one pod, then two | minority side: no leadership, majority continues; heal and compare `commit_index` | [tablet-unavailable.md](tablet-unavailable.md) |
 | 8 | Disk full | fill a pod's data volume (`dd` into a temp file on the same filesystem under `/var/lib/animus`) | expected (WAL path, sim-proven only): 503 `StorageFull` on writes, `storage_full` on `/admin/health`, self-recovery after freeing space with no restart; **unknown** for the LSM engine. Record the log, client errors and recovery | [disk-full.md](disk-full.md) |
 | 9 | Slow disk / CPU pressure | cgroup limits or a throttled device (`IOChaos` if installed) | elections stay stable? record churn alert and tail latency | [overload-and-throttling.md](overload-and-throttling.md) |
@@ -62,6 +64,39 @@ ordinals 3 and 4 exist.
 
 After each drill: the preflight checks again, the write/read oracle reports no lost
 acknowledged write, and any alert that should have fired did (and linked to the right page).
+
+## Automation status
+
+`scripts/drill-kind.sh` installs the operator and the cluster with the Helm charts, runs each
+drill as an independent leg and prints a result table (`drill-results.{tsv,json,md}`, per-pod
+logs and diagnostics are uploaded as the `drill-report` artifact). Legs, selectable with
+`DRILL_LEGS`:
+
+| Drill | Leg | Asserts |
+|---|---|---|
+| 1 | `kill-data-pod` | pod back Ready on its PVC, oracle: no lost acked write, 0 stalls |
+| 2 | `kill-control-leader` | new leader, `CreateTable`/`DeleteTable` work, no loss |
+| 3 | `quorum-loss` | `/admin/health` 503, `/admin/ready` 200, pods stay Ready, DDL refused; uncordon: voters return, orders checksum unchanged |
+| 4 | `lose-data-volume` | node-replace.md K sequence (drain, remove, delete PVC and pod), member rejoins `Active` |
+| 5 | `lose-control-voter-volume` | control-remove, delete PVC and pod, the operator re-adds the voter (#667 check) |
+| 6 | `scale-down` | `nodes` 5 to 4: pod gone, member `absent`, no `DrainFailed` |
+| 10 | `overload` | `ProvisionedThroughputExceededException` seen, no other error class, writes recover |
+| 11 | `backup-restore`, `pitr`, `disaster-rebuild` | see backup-restore-pitr.md |
+| E-2 | `recover-control` | see control-plane-quorum-loss.md |
+
+After every leg: all pods Ready, `/admin/health` 200 everywhere, every member `Active`, the
+write/read oracle reports no lost acknowledged write, and the 10k-item `orders` table equals its
+baseline checksum.
+
+**Stay manual**, and why: 7 network partition (needs a CNI that enforces `NetworkPolicy` per pod
+or `tc netem`, neither is guaranteed on the `kind` node image); 8 disk full (the `local-path`
+volumes are not size-enforced, so filling one fills the runner's disk; the real-filesystem form is
+`chaos_disk_full`); 9 slow disk / CPU pressure (needs `IOChaos` or cgroup throttling); 12 cert
+rotation and 13 encryption key (need the cert-manager / key-Secret substrate of
+`E2E_TLS`/`E2E_ENCRYPTION`; scriptable, not yet done); 14 whole-cluster upgrade (the rolling form is
+`upgrade-kind-nightly`; the recreate form is not scripted); the preflight alert checks (no
+alerting stack in the cluster); and every "record the behaviour" judgement (alert text, tail
+latency, whether a prediction deserves a bug).
 
 ## Execution record
 

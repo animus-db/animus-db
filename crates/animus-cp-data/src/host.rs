@@ -1427,6 +1427,55 @@ pub struct Reconciler<E: Env, S: StorageEngine> {
     ramp: HostingRampGauge,
 }
 
+/// A request to force-new-configuration recover one tablet group on this
+/// node (ADR 0077 phase 2, issue #1273). Sent by the admin action to the
+/// node's reconciler loop, which is the only task allowed to stop and
+/// re-host a group, so the recovery cannot interleave with a `tick`.
+pub struct TabletRecoveryRequest {
+    /// What to recover and whether the operator acknowledged the data loss.
+    pub args: TabletRecoveryRequestArgs,
+    /// Where the outcome goes.
+    pub reply: futures::channel::oneshot::Sender<Result<TabletRecoveryReport, String>>,
+}
+
+/// Sender half of the node's tablet-recovery mailbox.
+pub type TabletRecoveryTx = futures::channel::mpsc::Sender<TabletRecoveryRequest>;
+/// Receiver half, owned by the reconciler loop.
+pub type TabletRecoveryRx = futures::channel::mpsc::Receiver<TabletRecoveryRequest>;
+
+/// Capacity of the tablet-recovery mailbox (D-6, `docs/resource-bounds.md`):
+/// an operator action, one at a time in practice, so a small bound. A full
+/// mailbox refuses the request (the admin call fails, nothing queues).
+pub const TABLET_RECOVERY_MAILBOX: usize = 4;
+
+/// What a tablet recovery planned or did.
+#[derive(Debug, Clone)]
+pub struct TabletRecoveryReport {
+    /// The plan (from the live WAL state for a plan-only request, from the
+    /// stopped group's WAL for an applied one).
+    pub plan: animus_control::recover::ForceNewConfigPlan,
+    /// `true` once the WAL was rewritten (or was already a single-voter
+    /// configuration); `false` for a plan-only request.
+    pub applied: bool,
+    /// The pre-rewrite copy of the WAL file, if one was taken.
+    pub backup_file: Option<String>,
+    /// The live group's commit index when the request arrived (the figure to
+    /// compare across candidate survivors), if the group was hosted.
+    pub commit_index: Option<u64>,
+    /// Transactions with a still-undecided record or intent on the survivor
+    /// when the group was stopped (ADR 0077 section 12). The background
+    /// resolver and on-demand intent resolution decide each by asking the
+    /// coordinator; the operator reconciles any that aborts.
+    pub in_doubt_txns: Vec<crate::txn::TxnId>,
+}
+
+/// The node's tablet-recovery mailbox (one sender for the admin edge, one
+/// receiver for the reconciler loop).
+#[must_use]
+pub fn tablet_recovery_channel() -> (TabletRecoveryTx, TabletRecoveryRx) {
+    futures::channel::mpsc::channel(TABLET_RECOVERY_MAILBOX)
+}
+
 /// One tablet parked mid-teardown — see [`Reconciler::stopping`]'s doc.
 struct StoppingNode<E: Env, S: StorageEngine> {
     /// The halted driver handle, kept only so [`Reconciler::sweep_stopping`]
@@ -1446,6 +1495,11 @@ struct StoppingNode<E: Env, S: StorageEngine> {
     /// erasing (see [`Reconciler::finish_teardown`]); a reclaim (dropped
     /// table) erases unconditionally.
     release: bool,
+    /// ADR 0077 phase 2: this teardown is a force-new-configuration
+    /// recovery's stop, not an erase. When the driver finally stops, the
+    /// claim is cleared **without** touching any file, so the next `plan`
+    /// re-hosts the group from its (rewritten or untouched) WAL.
+    keep_files: bool,
     /// Whether [`Reconciler::sweep_stopping`] has already logged the "did
     /// not stop in time" warning and bumped [`Metric::
     /// CpReconcilerStopTimeout`] for this stopping episode — bumped **at
@@ -2812,6 +2866,7 @@ impl<E: Env, S: StorageEngine + 'static> Reconciler<E, S> {
                         node,
                         halted_at: self.env.now(),
                         release,
+                        keep_files: false,
                         warned: false,
                     },
                 );
@@ -2907,6 +2962,12 @@ impl<E: Env, S: StorageEngine + 'static> Reconciler<E, S> {
                 // confirmed true, so nothing can still be polling
                 // `recv_stream(tablet.0)`).
                 self.env.close_stream(tablet.0);
+                if stopping.keep_files {
+                    drop(stopping.node);
+                    self.engines.remove(&tablet);
+                    self.state.confirm_torn_down(tablet);
+                    continue;
+                }
                 self.finish_teardown(tablet, stopping.node, stopping.release)
                     .await;
                 continue;
@@ -2959,6 +3020,233 @@ impl<E: Env, S: StorageEngine + 'static> Reconciler<E, S> {
                 tablet = tablet.0,
                 "reconciler: removing the tablet's WAL"
             );
+        }
+    }
+}
+
+impl<E: Env, S: StorageEngine + 'static> Reconciler<E, S> {
+    /// ADR 0077 phase 2 (issue #1273): force-new-configuration recovery of one
+    /// tablet group on this node. See the ADR amendment for the design; in
+    /// short:
+    ///
+    /// 1. **Plan** (always; read-only): the survivor's recorded configuration,
+    ///    term and log extent, from the live WAL state.
+    /// 2. With `req.acknowledged`: refuse unless the control plane's failure
+    ///    detector already shows a **majority of the tablet's replicas down**
+    ///    (a healthy group must never be rewritten), **stop only this group**
+    ///    (the stop half of `teardown`: unregister, `shutdown`, wait for
+    ///    `is_stopped`, close the stream; never an erase), rewrite its WAL
+    ///    through [`animus_control::recover`] (per-group file or the shared
+    ///    WAL's tagged append), then clear the claim so the next `tick`
+    ///    re-hosts it from the rewritten WAL like any restart.
+    ///
+    /// Runs on the reconciler's own loop task, so no `tick` interleaves: the
+    /// ADR's "recovering mark" is the loop's own serialization. A crash at any
+    /// point leaves either the original WAL or the finished rewrite (the
+    /// rewrite is idempotent), so no mark needs to survive a restart.
+    ///
+    /// The control plane's replica set is corrected by the caller **after**
+    /// this returns (ADR section 9: WAL first, then `CasTabletReplicas`).
+    ///
+    /// # Errors
+    /// A human-readable refusal; nothing was written unless the message says
+    /// otherwise.
+    pub async fn force_new_configuration(
+        &mut self,
+        view: &MetadataView,
+        req: &TabletRecoveryRequestArgs,
+    ) -> Result<TabletRecoveryReport, String> {
+        use animus_control::recover::{self, DataLossAcknowledged};
+
+        let tablet = req.tablet;
+        let Some(t) = view.tablets.get(&tablet) else {
+            return Err(format!("tablet {} is not in the tablet map", tablet.0));
+        };
+        if !t.replicas.contains(&self.base_id) {
+            return Err(format!(
+                "this node ({}) is not a replica of tablet {} (replicas {:?}); \
+                 run the recovery on the surviving replica's node",
+                self.base_id, tablet.0, t.replicas
+            ));
+        }
+        if self.stopping.contains_key(&tablet) {
+            return Err(format!(
+                "tablet {}'s group is still stopping; retry shortly",
+                tablet.0
+            ));
+        }
+        let replicas = t.replicas.clone();
+        let wal_name = wal_file(tablet.0);
+        let shared = self.shared_wal.clone();
+        let target = |wal: &Option<Arc<SharedWal<KvCommand, KvState>>>| match wal {
+            Some(w) => TargetOwned::Shared(Arc::clone(w)),
+            None => TargetOwned::File(wal_name.clone()),
+        };
+        let owned = target(&shared);
+        let wal_target = owned.as_target(tablet);
+
+        let live_node = self.hosted.get(&tablet);
+        let commit_index = live_node.map(RaftKvNode::commit_index);
+        let in_doubt_txns: Vec<crate::txn::TxnId> = live_node
+            .map(|n| n.pending_txns().into_keys().collect())
+            .unwrap_or_default();
+
+        let plan = recover::plan_target::<E, KvCommand, KvState>(&self.env, &wal_target, &replicas)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !req.acknowledged {
+            return Ok(TabletRecoveryReport {
+                plan,
+                applied: false,
+                backup_file: None,
+                commit_index,
+                in_doubt_txns,
+            });
+        }
+        if plan.already_single_voter {
+            // A re-run after an interrupted recovery: the WAL step is done,
+            // so there is nothing to stop or write (the caller's control
+            // plane step still runs).
+            return Ok(TabletRecoveryReport {
+                plan,
+                applied: true,
+                backup_file: None,
+                commit_index,
+                in_doubt_txns,
+            });
+        }
+        // The guard reads the group's own recorded voters (the survivor's
+        // WAL), not `Metadata`'s replica list: the control plane's repair pass
+        // may already have swapped the dead replicas for live ones, which
+        // says nothing about whether the *Raft group* can still commit.
+        let voters = &plan.old_voters;
+        let live = voters.iter().filter(|r| !view.down.contains(*r)).count();
+        let majority = voters.len() / 2 + 1;
+        if live >= majority {
+            return Err(format!(
+                "tablet {} still has a live majority of its voters per the failure \
+                 detector ({live} of {} voters up, majority {majority}); recovery refused \
+                 because it would discard writes a healthy group can commit",
+                tablet.0,
+                voters.len()
+            ));
+        }
+        if let Some(expected) = req.expect_last_log_index
+            && plan.last_log_index != expected
+        {
+            return Err(format!(
+                "the survivor's log now ends at {} but the plan you reviewed ended at {expected}; \
+                 re-plan before acknowledging",
+                plan.last_log_index
+            ));
+        }
+
+        // Stop only this group (no erase). A group that is not hosted (its
+        // host failed, or it was never started on this boot) has nothing to
+        // stop.
+        if let Some(node) = self.hosted.remove(&tablet) {
+            (self.on_teardown)(tablet);
+            node.shutdown();
+            let deadline = self.env.now().saturating_add(RECLAIM_STOP_TIMEOUT);
+            while !node.is_stopped() {
+                if self.env.now() >= deadline {
+                    // Park it so a later sweep clears the claim without an
+                    // erase; nothing has been written.
+                    self.stopping.insert(
+                        tablet,
+                        StoppingNode {
+                            node,
+                            halted_at: self.env.now(),
+                            release: false,
+                            keep_files: true,
+                            warned: false,
+                        },
+                    );
+                    return Err(format!(
+                        "tablet {}'s group did not stop within {RECLAIM_STOP_TIMEOUT:?}; \
+                         nothing was written, retry",
+                        tablet.0
+                    ));
+                }
+                self.env.sleep(RECLAIM_STOP_POLL).await;
+            }
+            self.env.close_stream(tablet.0);
+            drop(node);
+            self.engines.remove(&tablet);
+        }
+
+        // The group is stopped: re-plan from its final WAL state and apply.
+        let ack = DataLossAcknowledged::acknowledging_that_unseen_writes_are_lost_and_other_voters_must_be_wiped();
+        let result = async {
+            let fresh =
+                recover::plan_target::<E, KvCommand, KvState>(&self.env, &wal_target, &replicas)
+                    .await?;
+            if let Some(expected) = req.expect_last_log_index
+                && fresh.last_log_index != expected
+            {
+                return Err(recover::ForceConfigError::PlanChanged);
+            }
+            recover::apply_target::<E, KvCommand, KvState>(
+                &self.env,
+                &wal_target,
+                &replicas,
+                &fresh,
+                ack,
+            )
+            .await
+        }
+        .await;
+        // Whatever happened, the claim is cleared so the next tick re-hosts
+        // the group from its WAL (rewritten, or untouched on a failure).
+        self.state.confirm_torn_down(tablet);
+        match result {
+            Ok(outcome) => Ok(TabletRecoveryReport {
+                plan: outcome.plan,
+                applied: true,
+                backup_file: outcome.backup_file,
+                commit_index,
+                in_doubt_txns,
+            }),
+            Err(e) => Err(format!(
+                "tablet {} recovery failed after stopping the group ({e}); the group \
+                 re-hosts from its unchanged WAL",
+                tablet.0
+            )),
+        }
+    }
+}
+
+/// The arguments of [`Reconciler::force_new_configuration`] (a
+/// [`TabletRecoveryRequest`] without its reply channel).
+#[derive(Debug, Clone)]
+pub struct TabletRecoveryRequestArgs {
+    /// The tablet group to recover.
+    pub tablet: TabletId,
+    /// See [`TabletRecoveryRequest::acknowledged`].
+    pub acknowledged: bool,
+    /// See [`TabletRecoveryRequest::expect_last_log_index`].
+    pub expect_last_log_index: Option<u64>,
+}
+
+/// An owned handle on the WAL a recovery addresses, so a borrowed
+/// [`animus_control::recover::WalTarget`] can be built from it.
+enum TargetOwned {
+    File(String),
+    Shared(Arc<SharedWal<KvCommand, KvState>>),
+}
+
+impl TargetOwned {
+    fn as_target(
+        &self,
+        tablet: TabletId,
+    ) -> animus_control::recover::WalTarget<'_, KvCommand, KvState> {
+        match self {
+            Self::File(f) => animus_control::recover::WalTarget::File(f),
+            Self::Shared(wal) => animus_control::recover::WalTarget::Shared {
+                wal,
+                file: SHARED_WAL,
+                tablet,
+            },
         }
     }
 }

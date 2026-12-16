@@ -173,6 +173,7 @@ async fn row_count(addr: SocketAddr, table: &str) -> Option<usize> {
             reverse: false,
             table: table.to_owned(),
             stale: false,
+            max_bytes: None,
         };
         animusd::write_frame(&mut s, &req).await.ok()?;
         match read_frame(&mut s).await.ok()?? {

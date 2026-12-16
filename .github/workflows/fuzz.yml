@@ -101,7 +101,7 @@ jobs:
           for t in $(cargo +nightly fuzz list); do
             echo "::group::fuzz $t"
             if ! cargo +nightly fuzz run "$t" -- \
-                -max_total_time="$FUZZ_SMOKE_SECS" -timeout=20 -rss_limit_mb=2048 -max_len=65536; then
+                -max_total_time="$FUZZ_SMOKE_SECS" -timeout=20 -rss_limit_mb=2048 -malloc_limit_mb=1024 -max_len=65536; then
               echo "::error::fuzz target $t found a crash (see the uploaded fuzz-artifacts)"
               failed=1
             fi
@@ -163,7 +163,7 @@ jobs:
         run: |
           secs="${{ github.event.inputs.secs_per_target || '1200' }}"
           cargo +nightly fuzz run "${{ matrix.target }}" -- \
-            -max_total_time="$secs" -timeout=20 -rss_limit_mb=2048 -max_len=65536
+            -max_total_time="$secs" -timeout=20 -rss_limit_mb=2048 -malloc_limit_mb=1024 -max_len=65536
       - name: Minimize the grown corpus
         if: success()
         run: cargo +nightly fuzz cmin "${{ matrix.target }}"

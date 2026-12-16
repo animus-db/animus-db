@@ -407,6 +407,36 @@ pub async fn start_single_node(dir: &Path, backend: StorageBackend) -> (Node, Cl
     (node, config)
 }
 
+/// [`start_single_node`] with a config hook and a start hook (issue #1433):
+/// binds one combined node on `dir` (holding its listeners), lets `customize`
+/// edit the assembled [`ClusterConfig`] (e.g. `dynamo_auth`), then starts the
+/// node with `start` (replacing `run_bound_node_with`, for tests that pin
+/// stream-seal knobs or a PITR cadence). Bind-and-hold, no retry loop.
+pub async fn start_single_node_with<F, Fut>(
+    dir: &Path,
+    customize: impl FnOnce(&mut ClusterConfig),
+    start: F,
+) -> (Node, ClusterConfig)
+where
+    F: FnOnce(animusd::BoundNode, ClusterConfig) -> Fut,
+    Fut: Future<Output = std::io::Result<Node>>,
+{
+    let bound = Node::bind(animusd::config::node_id(0), unbound_role_addrs(0), dir)
+        .await
+        .unwrap_or_else(|e| panic!("start_single_node_with: bind failed: {e}"));
+    let mut config = ClusterConfig {
+        version: animusd::config::CLUSTER_CONFIG_VERSION,
+        nodes: vec![bound_role_addrs(&bound)],
+        dynamo_auth: None,
+        cluster_settings: None,
+    };
+    customize(&mut config);
+    let node = start(bound, config.clone())
+        .await
+        .unwrap_or_else(|e| panic!("start_single_node_with: start failed: {e}"));
+    (node, config)
+}
+
 /// Restart a node on the **same addresses + data dir** (the durability tests'
 /// same-address recovery), retrying the rebind briefly. A clean shutdown frees
 /// the ports, but another test binary's `free_addrs` probe can bind a just-freed
@@ -471,6 +501,42 @@ pub async fn bring_up_deadline(
     deadline: Duration,
 ) -> (Vec<Node>, ClusterConfig) {
     bring_up_deadline_with(n, dir, deadline, |_| {}).await
+}
+
+/// Bind an `n`-voter combined-mode config (every node [`Node::bind`]-bound,
+/// so the config carries real addresses) but **start only node 0**: peers
+/// `1..n` are never started, so node 0's control Raft can never reach a
+/// quorum — the cheapest genuinely leaderless node (issue #1433). The peers'
+/// listeners are dropped (their [`reserve_addrs`] reservations stay held, so
+/// the ports still refuse connections exactly as an absent peer's would).
+/// Bind-and-hold, no retry; `deadline` bounds the whole bring-up.
+pub async fn bring_up_lone_voter_deadline(n: usize, dir: &Path, deadline: Duration) -> Node {
+    timeout(deadline, async move {
+        let mut bounds = Vec::with_capacity(n);
+        for i in 0..n {
+            let bound = Node::bind(
+                animusd::config::node_id(i),
+                unbound_role_addrs(i),
+                dir.join(format!("core-{i}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("bring_up_lone_voter: node {i} failed to bind: {e}"));
+            bounds.push(bound);
+        }
+        let config = ClusterConfig {
+            version: animusd::config::CLUSTER_CONFIG_VERSION,
+            nodes: bounds.iter().map(bound_role_addrs).collect(),
+            dynamo_auth: None,
+            cluster_settings: None,
+        };
+        let first = bounds.swap_remove(0);
+        drop(bounds);
+        animusd::run_bound_node(first, &config, 0)
+            .await
+            .unwrap_or_else(|e| panic!("bring_up_lone_voter: node 0 failed to start: {e}"))
+    })
+    .await
+    .unwrap_or_else(|_| panic!("bring_up_lone_voter: did not come up within {deadline:?}"))
 }
 
 /// [`bring_up_deadline`] with a config hook: `customize` runs on the
@@ -1015,96 +1081,136 @@ pub async fn join_allocated_fresh_deadline(
 /// (`animusd control`'s `run_node_control`) plus `data_n` data-only nodes
 /// (`animusd data`'s `run_node_data`, `ControlHandle::Remote`) — **no**
 /// combined-mode node anywhere, one process (in this test binary) per node,
-/// each its own `ClusterEdgeState`. Retries the (allocate-fresh-ports +
-/// start-all) as a unit, the same port-TOCTOU mitigation every other bring-up
-/// helper in this module uses. Moved here from `tests/data_only.rs` (ADR 0035
-/// PR5) so `tests/data_join.rs` can reuse it verbatim instead of duplicating
-/// the split-config assembly.
+/// each its own `ClusterEdgeState`. Control nodes run the default (`Lsm`)
+/// backend, data nodes `Memory`. Bind-and-hold like [`bring_up_deadline`]
+/// (see [`bring_up_split_deadline`]). Moved here from `tests/data_only.rs`
+/// (ADR 0035 PR5) so `tests/data_join.rs` can reuse it verbatim instead of
+/// duplicating the split-config assembly.
 pub async fn bring_up_split(
     control_n: usize,
     data_n: usize,
     dir: &Path,
 ) -> (Vec<Node>, Vec<Node>, ClusterConfig) {
-    let total = control_n + data_n;
-    for attempt in 0..16 {
-        let addrs = free_addrs(total * 6);
-        let nodes_cfg: Vec<RoleAddrs> = (0..total)
-            .map(|i| {
-                let role = if i < control_n {
-                    NodeRole::Control
-                } else {
-                    NodeRole::Data
-                };
-                RoleAddrs {
-                    id: animusd::config::node_id(i),
-                    role,
-                    internal: addrs[6 * i],
-                    client: addrs[6 * i + 1],
-                    dynamo: addrs[6 * i + 2],
-                    admin: addrs[6 * i + 3],
-                    intra: addrs[6 * i + 4],
-                    console: addrs[6 * i + 5],
-                    advertise_host: None,
-                    tls: None,
-                    encryption_key_path: None,
-                    labels: Default::default(),
-                    overload: None,
-                }
-            })
+    let (control_nodes, data_nodes, config, _, _) = bring_up_split_deadline(
+        control_n,
+        data_n,
+        dir,
+        Duration::from_secs(60),
+        StorageBackend::default(),
+        StorageBackend::Memory,
+    )
+    .await;
+    (control_nodes, data_nodes, config)
+}
+
+/// A fresh [`RoleAddrs`] for a control-only or data-only split node:
+/// [`reserve_addrs`]-reserved ports like [`unbound_role_addrs`], with `role`
+/// set to `Control` or `Data`.
+fn split_role_addrs(index: usize, role: NodeRole) -> RoleAddrs {
+    RoleAddrs {
+        role,
+        ..unbound_role_addrs(index)
+    }
+}
+
+/// Bring up a split cluster **bind-then-start, no retry** (issue #1433):
+/// every control-only node is [`Node::bind_control`]-bound and every
+/// data-only node [`Node::bind_data`]-bound (holding all their listeners)
+/// before any node starts, the config is assembled from the bound
+/// addresses, then control nodes start first and data nodes after. `deadline`
+/// is a pure liveness bound on the whole bring-up. Returns the control
+/// nodes, data nodes, the config, and each node's own data dir
+/// (`core-{i}` / `data-{i}`) so a full-outage restart can rebind every node
+/// on its own dir and addresses. `control_backend`/`data_backend` select the
+/// engine of each role.
+pub async fn bring_up_split_deadline(
+    control_n: usize,
+    data_n: usize,
+    dir: &Path,
+    deadline: Duration,
+    control_backend: StorageBackend,
+    data_backend: StorageBackend,
+) -> (
+    Vec<Node>,
+    Vec<Node>,
+    ClusterConfig,
+    Vec<PathBuf>,
+    Vec<PathBuf>,
+) {
+    timeout(deadline, async move {
+        let control_dirs: Vec<PathBuf> = (0..control_n)
+            .map(|i| dir.join(format!("core-{i}")))
             .collect();
+        let data_dirs: Vec<PathBuf> = (0..data_n)
+            .map(|i| dir.join(format!("data-{}", control_n + i)))
+            .collect();
+        let mut nodes_cfg = Vec::with_capacity(control_n + data_n);
+        let mut control_bounds = Vec::with_capacity(control_n);
+        for (i, d) in control_dirs.iter().enumerate() {
+            let a = split_role_addrs(i, NodeRole::Control);
+            let bound = Node::bind_control(a.id.clone(), a.clone(), d)
+                .await
+                .unwrap_or_else(|e| panic!("bring_up_split: control node {i} failed to bind: {e}"));
+            nodes_cfg.push(RoleAddrs {
+                internal: bound.control_addr(),
+                client: bound.client_addr(),
+                admin: bound.admin_addr(),
+                intra: bound.intra_addr(),
+                // A control-only node binds no dynamo/console listener; keep
+                // the reserved placeholder addresses.
+                ..a
+            });
+            control_bounds.push(bound);
+        }
+        let mut data_bounds = Vec::with_capacity(data_n);
+        for (j, d) in data_dirs.iter().enumerate() {
+            let i = control_n + j;
+            let a = split_role_addrs(i, NodeRole::Data);
+            let bound = Node::bind_data(a.id.clone(), a.clone(), d)
+                .await
+                .unwrap_or_else(|e| panic!("bring_up_split: data node {i} failed to bind: {e}"));
+            nodes_cfg.push(RoleAddrs {
+                internal: bound.internal_addr(),
+                client: bound.client_addr(),
+                dynamo: bound.dynamo_addr(),
+                admin: bound.admin_addr(),
+                intra: bound.intra_addr(),
+                console: bound.console_addr(),
+                ..a
+            });
+            data_bounds.push(bound);
+        }
         let config = ClusterConfig {
             version: animusd::config::CLUSTER_CONFIG_VERSION,
             nodes: nodes_cfg,
             dynamo_auth: None,
             cluster_settings: None,
         };
-
-        let mut control_nodes = Vec::new();
-        let mut data_nodes = Vec::new();
-        let mut failed = false;
-        for i in 0..control_n {
-            match animusd::run_node_control(
-                &config,
-                i,
-                dir.join(format!("a{attempt}-c{i}")),
-                animusd::StorageBackend::default(),
-            )
-            .await
-            {
-                Ok(n) => control_nodes.push(n),
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        if !failed {
-            for i in control_n..total {
-                match animusd::run_node_data(
-                    &config,
-                    i,
-                    dir.join(format!("a{attempt}-d{i}")),
-                    StorageBackend::Memory,
-                )
+        let mut control_nodes = Vec::with_capacity(control_n);
+        for (i, bound) in control_bounds.into_iter().enumerate() {
+            let n = animusd::run_bound_node_control(bound, &config, i, control_backend)
                 .await
-                {
-                    Ok(n) => data_nodes.push(n),
-                    Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                }
-            }
+                .unwrap_or_else(|e| {
+                    panic!("bring_up_split: control node {i} failed to start: {e}")
+                });
+            control_nodes.push(n);
         }
-        if !failed {
-            return (control_nodes, data_nodes, config);
+        let mut data_nodes = Vec::with_capacity(data_n);
+        for (j, bound) in data_bounds.into_iter().enumerate() {
+            let i = control_n + j;
+            let n = animusd::run_bound_node_data(bound, &config, i, data_backend)
+                .await
+                .unwrap_or_else(|e| panic!("bring_up_split: data node {i} failed to start: {e}"));
+            data_nodes.push(n);
         }
-        for n in control_nodes.iter().chain(data_nodes.iter()) {
-            n.shutdown_graceful().await;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!("could not bring up split cluster after retries (ports kept getting stolen)");
+        (control_nodes, data_nodes, config, control_dirs, data_dirs)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "bring_up_split: {control_n}+{data_n}-node split cluster did not come up within {deadline:?}"
+        )
+    })
 }
 
 /// Wait for at least one of `control_nodes` to become the control-plane

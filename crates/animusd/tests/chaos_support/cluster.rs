@@ -45,6 +45,17 @@ pub struct ChaosCluster {
     /// `RUST_LOG` for the node processes (`tracing` `EnvFilter` syntax); `None`
     /// leaves the node's own default (`info`).
     log_filter: Option<String>,
+    /// `libfaketime` wiring for the clock-skew scenario; `None` = every node
+    /// runs on the host clock.
+    faketime: Option<Faketime>,
+}
+
+/// Per-node `libfaketime` offset files (see `clock.rs`).
+struct Faketime {
+    lib: PathBuf,
+    /// Node `i`'s offset file, re-read by the preloaded library on every
+    /// clock call (`FAKETIME_NO_CACHE`), so an edit takes effect live.
+    files: Vec<PathBuf>,
 }
 
 impl ChaosCluster {
@@ -152,6 +163,7 @@ impl ChaosCluster {
             data_dirs: (0..n).map(|_| None).collect(),
             paused: vec![false; n],
             log_filter: None,
+            faketime: None,
             proxies,
         }
     }
@@ -230,6 +242,92 @@ impl ChaosCluster {
         self.data_dirs[i] = Some(dir);
     }
 
+    #[allow(dead_code, reason = "used by the clock-skew scenario only")]
+    /// Run every node under `libfaketime` (`lib` = `libfaketime.so.1`) with a
+    /// per-node offset file, all at offset 0, for every later `start`.
+    pub fn enable_faketime(&mut self, lib: PathBuf) {
+        assert!(
+            self.children.iter().all(Option::is_none),
+            "enable_faketime before the first start"
+        );
+        let files: Vec<PathBuf> = (0..self.n)
+            .map(|i| self.root.join(format!("faketime{i}")))
+            .collect();
+        self.faketime = Some(Faketime { lib, files });
+        for i in 0..self.n {
+            self.set_clock_offset(i, 0);
+        }
+    }
+
+    #[allow(dead_code, reason = "used by the clock-skew scenario only")]
+    /// Set node `i`'s clock offset in seconds (negative = behind). A running
+    /// node sees it at its next clock read; a node started afterwards boots
+    /// with it (and `ProdEnv` anchors `env.now()` to the boot calendar time,
+    /// so a boot-time offset skews the HLC wall component for the process's
+    /// whole life).
+    pub fn set_clock_offset(&self, i: usize, secs: i64) {
+        let ft = self.faketime.as_ref().expect("faketime enabled");
+        // Write-then-rename so the library never reads a half-written file.
+        let tmp = ft.files[i].with_extension("tmp");
+        std::fs::write(&tmp, format!("{secs:+}")).expect("write faketime offset");
+        std::fs::rename(&tmp, &ft.files[i]).expect("install faketime offset");
+    }
+
+    #[allow(dead_code, reason = "used by the clock-skew scenario only")]
+    /// Prove the skew mechanism is live, so a green run cannot be a vacuous
+    /// one: every running node has `libfaketime` mapped, and `date` under the
+    /// same preload environment reads a node's offset file as a real clock
+    /// step. Leaves every offset at 0.
+    pub fn faketime_selftest(&self) -> Result<(), String> {
+        let ft = self.faketime.as_ref().expect("faketime enabled");
+        for i in 0..self.n {
+            let Some(pid) = self.pid(i) else { continue };
+            // `spawn` returns once the kernel has exec'd; the dynamic loader
+            // maps the preload a moment later, so poll for it.
+            let t0 = std::time::Instant::now();
+            loop {
+                let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+                    .map_err(|e| format!("read /proc/{pid}/maps: {e}"))?;
+                if maps.contains("libfaketime") {
+                    break;
+                }
+                if t0.elapsed() > Duration::from_secs(10) {
+                    return Err(format!("n{i} (pid {pid}) has no libfaketime mapped"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let epoch = |ft: &Faketime| -> Result<i64, String> {
+            let out = Command::new("date")
+                .arg("+%s")
+                .env("LD_PRELOAD", &ft.lib)
+                .env("FAKETIME_TIMESTAMP_FILE", &ft.files[0])
+                .env("FAKETIME_NO_CACHE", "1")
+                .env("FAKETIME_DONT_FAKE_MONOTONIC", "1")
+                .output()
+                .map_err(|e| format!("run date: {e}"))?;
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .map_err(|e| format!("parse date output: {e}"))
+        };
+        let real = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        for off in [3600i64, -3600] {
+            self.set_clock_offset(0, off);
+            let got = epoch(ft)?;
+            self.set_clock_offset(0, 0);
+            if (got - real - off).abs() > 10 {
+                return Err(format!(
+                    "offset {off:+}s read back as {:+}s under libfaketime",
+                    got - real
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[allow(dead_code, reason = "used by the soak only")]
     /// Set the nodes' log filter (`RUST_LOG` syntax) for every later `start`.
     pub fn set_log_filter(&mut self, filter: Option<String>) {
@@ -252,6 +350,15 @@ impl ChaosCluster {
         let mut cmd = Command::new(BIN);
         if let Some(f) = &self.log_filter {
             cmd.env("RUST_LOG", f);
+        }
+        if let Some(ft) = &self.faketime {
+            // Only `CLOCK_REALTIME` is skewed: that is what a real clock step
+            // does, and every deadline in the node is monotonic. The file is
+            // re-read on every call so an edit lands live.
+            cmd.env("LD_PRELOAD", &ft.lib)
+                .env("FAKETIME_TIMESTAMP_FILE", &ft.files[i])
+                .env("FAKETIME_NO_CACHE", "1")
+                .env("FAKETIME_DONT_FAKE_MONOTONIC", "1");
         }
         let child = cmd
             .arg("--config")
