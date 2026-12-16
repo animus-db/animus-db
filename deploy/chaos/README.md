@@ -48,8 +48,8 @@ Every manifest selects pods of an `AnimusCluster` named `chaos` in namespace
 | `network-partition.yaml` | `NetworkChaos` | `partition` one pod from the rest, both directions | `Fault::Isolate` / `Split` |
 | `network-delay.yaml` | `NetworkChaos` | `delay` 300 ms +/- 100 ms between all pods | `Fault::Delay` |
 | `network-loss.yaml` | `NetworkChaos` | 20 % packet `loss` on one pod | (new: real packet loss) |
-| `io-latency.yaml` | `IOChaos` | 100 ms latency on every IO under `/var/lib/animus` | slow disk (pending in the bare harness) |
-| `time-skew.yaml` | `TimeChaos` | clock offset on one pod | clock skew (k8s-only) |
+| `io-latency.yaml` | `IOChaos` | 100 ms latency on every IO under `/var/lib/animus` | slow disk: the bare harness has it as `chaos_slow_disk` (dm-delay, `docs/chaos.md`); this manifest stays an unvalidated Kubernetes design |
+| `time-skew.yaml` | `TimeChaos` | clock offset on one pod | clock skew: the bare harness has it as `chaos_clock_skew` (libfaketime, `docs/chaos.md`); this manifest stays an unvalidated Kubernetes design |
 | `io-disk-full.yaml` | `IOChaos` | `ENOSPC` on writes | **DO NOT RUN**: blocked on #1185 (see the file) |
 
 There is no SIGSTOP equivalent among the Chaos Mesh kinds; the stall fault is

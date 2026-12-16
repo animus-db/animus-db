@@ -91,6 +91,18 @@ retention window). A backup outlives its source table and stays describable afte
 
 ## A real drill (E-3 requires one on real nodes)
 
+**Automated, first run pending.** `scripts/drill-kind.sh` (legs `backup-restore`, `pitr`,
+`disaster-rebuild`; job `drills-kind`) runs this on a real `kind` cluster installed with the Helm
+charts: RustFS in the cluster as the S3 backend (`spec.s3.backupStore`), a 10k-item table with a GSI,
+backup, restore into a new table with a sha256 checksum over every item equal to the backup point,
+the post-backup write absent from the restore, the GSI rebuilt, PITR to a timestamp T1 (items
+before T1 only, an item changed after T1 at its old value, an out-of-window time refused),
+`UseLatestRestorableTime`, the measured `Latest` lag, and the worst case below. The drill forces
+PITR sealing with about 18 MiB of writes because the operator exposes no `--stream-seal-age`. It
+counts as executed once the first scheduled run is green; until then everything below is a prediction.
+The worst-case leg records, rather than asserts, whether the restore into a fresh cluster works
+(this page predicts it does not); the objects surviving in the bucket is asserted.
+
 Repeat on a staging cluster that has the production shape: real `--backup-store s3://...`
 (or `fs:` on a mounted volume), TLS and encryption on if production has them, a table
 with GSIs (rebuilt on restore, not copied), enough data for sizes and timings to mean

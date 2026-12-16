@@ -23,6 +23,10 @@ pub enum Scenario {
     Pause,
     Delay,
     Mixed,
+    /// Wall-clock steps and boot-time clock offsets on single nodes under
+    /// `libfaketime` (`chaos_clock_skew`). Not part of `Mixed`: it needs the
+    /// preload library, so it is opt-in by name.
+    ClockSkew,
 }
 
 impl Scenario {
@@ -34,6 +38,7 @@ impl Scenario {
             Scenario::Pause => "pause",
             Scenario::Delay => "delay",
             Scenario::Mixed => "mixed",
+            Scenario::ClockSkew => "clock_skew",
         }
     }
 
@@ -41,6 +46,7 @@ impl Scenario {
     pub fn default_secs(self) -> u64 {
         match self {
             Scenario::Smoke => 90,
+            Scenario::ClockSkew => 180,
             _ => 150,
         }
     }
@@ -80,6 +86,24 @@ pub enum Fault {
     Pause { node: Sel, dur: Duration },
     /// Add per-chunk latency on every proxied link.
     Delay { delay: Duration, dur: Duration },
+    /// Step node's wall clock by `offset_s` seconds while it runs (a live
+    /// `CLOCK_REALTIME` jump: `wall_now()` moves, the boot-anchored `now()`
+    /// does not), hold it for `dur`, then step it back to true time.
+    ClockStep {
+        node: Sel,
+        offset_s: i64,
+        dur: Duration,
+    },
+    /// `kill -9` the node, restart it with its clock already `offset_s`
+    /// seconds off (the boot anchor under the HLC is skewed for the process's
+    /// life), hold for `hold`, then step the live clock back to true time. An
+    /// `offset_s` of 0 is a plain restart that re-anchors on true time.
+    ClockBoot {
+        node: Sel,
+        offset_s: i64,
+        down: Duration,
+        hold: Duration,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +169,8 @@ fn random_fault(kind: Scenario, rng: &mut Rng, n: usize) -> Fault {
             delay: Duration::from_millis(rng.range(100, 600)),
             dur,
         },
+        // `plan` builds this scenario's schedule itself.
+        Scenario::ClockSkew => unreachable!("clock_skew has a fixed plan"),
         Scenario::Smoke | Scenario::Mixed => {
             let pick = [
                 Scenario::Kill,
@@ -183,6 +209,57 @@ pub fn plan(scn: Scenario, seed: u64, total: Duration, n: usize) -> Vec<Step> {
             },
         ];
     }
+    if scn == Scenario::ClockSkew {
+        // Live wall-clock steps (+1 h, -1 h) on the control leader and a
+        // seeded node, then boot-time offsets (+10 min on the control leader,
+        // -10 min on a seeded node: the HLC's anchor is skewed for that
+        // process's life), then a restart of the control leader at true time
+        // (the HLC floor must survive being re-anchored back).
+        let other = rng.below(n as u64) as usize;
+        let h = 3600;
+        let m = 600;
+        let faults = [
+            Fault::ClockStep {
+                node: Sel::ControlLeader,
+                offset_s: h,
+                dur: secs(12),
+            },
+            Fault::ClockStep {
+                node: Sel::Idx(other),
+                offset_s: -h,
+                dur: secs(12),
+            },
+            Fault::ClockBoot {
+                node: Sel::ControlLeader,
+                offset_s: m,
+                down: secs(5),
+                hold: secs(20),
+            },
+            Fault::ClockBoot {
+                node: Sel::Idx(other),
+                offset_s: -m,
+                down: secs(5),
+                hold: secs(20),
+            },
+            Fault::ClockBoot {
+                node: Sel::ControlLeader,
+                offset_s: 0,
+                down: secs(5),
+                hold: secs(5),
+            },
+        ];
+        let mut steps = Vec::new();
+        let mut t = 8;
+        for fault in faults {
+            let busy = fault_span(&fault);
+            if t + busy.as_secs() + 20 > total_s {
+                break;
+            }
+            steps.push(Step { at: secs(t), fault });
+            t += busy.as_secs() + 8;
+        }
+        return steps;
+    }
     let mut steps = Vec::new();
     let mut t = 8;
     if scn == Scenario::Kill {
@@ -218,7 +295,9 @@ fn fault_span(f: &Fault) -> Duration {
         | Fault::Split { dur, .. }
         | Fault::OneWay { dur, .. }
         | Fault::Pause { dur, .. }
-        | Fault::Delay { dur, .. } => *dur,
+        | Fault::Delay { dur, .. }
+        | Fault::ClockStep { dur, .. } => *dur,
+        Fault::ClockBoot { down, hold, .. } => *down + *hold,
     }
 }
 
@@ -310,6 +389,43 @@ pub async fn run_plan(
                 tokio::time::sleep(*dur).await;
                 cluster.resume(i);
                 log(events, format!("SIGCONT n{i}"));
+            }
+            Fault::ClockStep {
+                node,
+                offset_s,
+                dur,
+            } => {
+                let (i, how) = resolve(cluster, *node, &mut rng).await;
+                log(
+                    events,
+                    format!("step n{i} ({how}) clock by {offset_s:+}s for {dur:?}"),
+                );
+                cluster.set_clock_offset(i, *offset_s);
+                tokio::time::sleep(*dur).await;
+                cluster.set_clock_offset(i, 0);
+                log(events, format!("n{i} clock back to true time"));
+            }
+            Fault::ClockBoot {
+                node,
+                offset_s,
+                down,
+                hold,
+            } => {
+                let (i, how) = resolve(cluster, *node, &mut rng).await;
+                log(
+                    events,
+                    format!("kill -9 n{i} ({how}), restart with its clock {offset_s:+}s off"),
+                );
+                cluster.kill9(i);
+                cluster.set_clock_offset(i, *offset_s);
+                tokio::time::sleep(*down).await;
+                cluster.start(i);
+                tokio::time::sleep(*hold).await;
+                cluster.set_clock_offset(i, 0);
+                log(
+                    events,
+                    format!("n{i} live clock back to true time (boot anchor stays until restart)"),
+                );
             }
             Fault::Delay { delay, dur } => {
                 log(events, format!("delay {delay:?} on every link for {dur:?}"));

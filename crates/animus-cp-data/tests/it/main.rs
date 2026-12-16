@@ -67,6 +67,7 @@ mod release_race_corpus;
 mod resolved_restage_replica_determinism;
 mod restart_after_install_snapshot;
 mod restart_caught_up_voter;
+mod scan_byte_cap;
 mod seal_marker_halted_gate;
 mod seed_batch;
 mod shared_engine;

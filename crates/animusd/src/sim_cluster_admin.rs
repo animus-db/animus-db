@@ -1380,7 +1380,13 @@ fn run_metric_references_exist_in_exposition(seed: u64) {
     )
     .join("../..");
     let mut files = Vec::new();
-    for d in ["docs", "website", "deploy/observability"] {
+    for d in [
+        "docs",
+        "website",
+        "deploy/observability",
+        "deploy/helm",
+        "deploy/operator",
+    ] {
         collect_files(&root.join(d), &mut files);
     }
     assert!(
