@@ -3565,6 +3565,17 @@ Lesson: `docs/lessons/code-patterns/2026-10-23-a-control-plane-install-must-hold
 
 The tenth gate (cluster version 10) guards the data-plane `TxnSettle`/`TxnReap` commands (`animus-cp-data`'s `gates.rs` row). `sim_versions.rs` has a `Release(10)` column and a `TxnSettled` row; literal-9 tests were moved to 10. ADR 0073's 2026-10-27 amendment.
 
+## Pre-vote dueling tie-break (issue #1471, ADR 0078's 2026-12-12 amendment)
+
+`handle_pre_vote` refuses a higher-id candidate's pre-vote for the same prospective term while this node's own
+FIRST live pre-vote round is running (`round_first`, no `campaign_hold`, deadline not lapsed) unless that
+candidate's log is strictly better; counter `CampaignStats.pv_refused_tie_break`. Without it two surviving
+pre-candidates of an RF3 group grant each other, both start a real election, split the vote and the term climbs.
+Class L (node-local, no wire or state change). Do not extend it to restarted rounds (that is the livelock
+guard) and keep the strictly-better-log exception. Tests: `tests/it/dueling_prevote.rs`. Pinned digests and
+seeds in `animus-cp-data`'s `election_backpressure_corpus.rs` (cell 12, controls c and f) depend on it.
+Lesson: `docs/lessons/code-patterns/2026-12-12-symmetric-pre-vote-grants-between-simultaneous-pre-candidates-duel.md`.
+
 ## InstallSnapshot transfer gotchas (issue #1468)
 
 - Acks carry no image identity. A follower that gets a nonzero-offset chunk of a

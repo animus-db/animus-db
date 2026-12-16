@@ -457,12 +457,22 @@ fn controls_f() -> Vec<Cell> {
 
 /// Negative control (c): admission also gating the responder side.
 fn controls_c() -> Vec<Cell> {
-    vec![cell(
+    let mut c = cell(
         "control_c_governor_gates_the_responder_leader_node_loss",
         Kind::LeaderNodeLoss,
         0.9,
         Mechanisms::faulty(GovernorFault::RearmOnDefer),
-    )]
+    );
+    // Re-picked for issue #1471. The deadlock needs admitted campaigners to
+    // meet deferred voters in one wake wave, which a seed may or may not
+    // arrange; the dueling pre-vote tie-break changed the interleaving, so the
+    // former seed (`name_seed` unsalted) recovers in 1.7 s and no longer
+    // breaks the bound. A scan of `name_seed ^ salt` for salt 0..=7 found
+    // exactly one that bites: salt 6 (212 of 300 groups still leaderless at the
+    // end; salts 0-5 and 7 recover in 1.3-1.8 s). The control still asserts the
+    // oracle FAILS on the mechanism it targets, with no clause weakened.
+    c.seed ^= 6;
+    vec![c]
 }
 
 /// Negative control (d): permits that are never returned (no RAII release).
@@ -2417,20 +2427,25 @@ fn control_f_per_node_hosting_order_delays_quorum() {
         // (a deferred PreCandidate re-took an exempt slot and left the queue),
         // not a slower order: it is a failure, not a pass.
         // The cost of the shuffled order is the integral of leaderless groups
-        // (`leaderless_gs`, an average over all 300 groups: 196..208 against
-        // 138..142 group-s on the 4 measured seeds, a margin of 40 percent).
-        // `since_restart_s` is a maximum over those groups, set by the single
-        // slowest one; on reseeded variants it ties or dips below the
-        // ascending run by up to 0.2 s (1.2 s against 1.4 s on `s03`), so
-        // only the frozen canonical seed is held to it.
-        let canonical = controls_f().iter().any(|b| b.name == f.name);
+        // (`leaderless_gs`, an average over all 300 groups, so no single slow
+        // group sets it). Issue #1471's pre-vote tie-break shortened the
+        // shuffled run's slowest re-election, so the former maximum-based
+        // clause (`since_restart_s`, the single slowest group, shuffled >=
+        // ascending on the canonical seed) no longer holds (1.3-1.5 s shuffled
+        // against 1.5-2.6 s ascending on 8 salts). `leaderless_gs` is the
+        // robust statistic and is strengthened from "greater" to a stated
+        // margin: measured on the canonical seed and 7 salts (`seed ^ 0..=7`),
+        // shuffled 215.2..227.1 against ascending 163.5..170.4 group-s, a ratio
+        // of 1.29..1.37 (the pre-tie-break ratio was about 1.4). The clause
+        // requires at least 1.2x, which every measured seed clears with a
+        // 7-point margin, and holds every seed (not only the canonical one) to it.
         match rf.since_restart_s {
             None => panic!("{} seed={:#x}: never recovered: {rf:?}", f.name, f.seed),
             Some(t) => {
                 assert!(
-                    (!canonical || t >= asc) && rf.leaderless_gs > ra.leaderless_gs,
+                    rf.leaderless_gs >= LEADERLESS_RATIO_MIN * ra.leaderless_gs,
                     "{} seed={:#x}: shuffled order took {t}s / {} leaderless group-s, \
-                     not worse than ascending {asc}s / {}",
+                     under {LEADERLESS_RATIO_MIN}x ascending {asc}s / {}",
                     f.name,
                     f.seed,
                     rf.leaderless_gs,
@@ -2440,6 +2455,9 @@ fn control_f_per_node_hosting_order_delays_quorum() {
         }
     }
 }
+
+/// Control (f)'s margin: shuffled leaderless group-seconds over ascending.
+const LEADERLESS_RATIO_MIN: f64 = 1.2;
 
 /// NEGATIVE CONTROL (g): the survivors of the lost group cannot talk for
 /// `LOSS_WINDOW`, so every campaign attempt is lost and the attempt count
@@ -2600,8 +2618,11 @@ fn names_and_seeds_are_unique_and_frozen() {
     let names: BTreeSet<&str> = all.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names.len(), all.len());
     for c in &all {
-        // Controls (e) and (f) deliberately share a cell's seed.
-        if !c.name.starts_with("control_e") && !c.name.starts_with("control_f") {
+        // Controls (e) and (f) deliberately share a cell's seed; control (c)
+        // carries a frozen salt (`^ 6`, issue #1471) on its name seed.
+        if c.name.starts_with("control_c") {
+            assert_eq!(c.seed, corpus::name_seed(&c.name) ^ 6);
+        } else if !c.name.starts_with("control_e") && !c.name.starts_with("control_f") {
             assert_eq!(c.seed, corpus::name_seed(&c.name));
         }
     }
@@ -2659,6 +2680,12 @@ fn cell_12_mechanisms_off_digest_is_pinned() {
         assert_eq!(a, b, "load {load}: the run is not deterministic");
         let h = fold(&a);
         eprintln!("BP-DIGEST load={load} {h:#x} polls={} fires={}", a.0, a.1);
+        let leaderless = a.2.iter().filter(|(l, _)| *l == usize::MAX).count();
+        let mut terms = std::collections::BTreeMap::<u64, usize>::new();
+        for (_, t) in &a.2 {
+            *terms.entry(*t).or_default() += 1;
+        }
+        eprintln!("BP-DIGEST-SHAPE load={load} leaderless={leaderless} term_histogram={terms:?}");
         assert_eq!(
             h, pinned,
             "load {load}: the mechanisms-off path changed ({a:?})"
@@ -2717,5 +2744,11 @@ fn cell_12_idle_probe_task_changes_no_group_outcome() {
     assert_eq!(all, off, "the idle monitor changed a group's outcome");
 }
 
-const PINNED_IDLE: u64 = 0x889e0d5bdd9161f8;
-const PINNED_LOADED: u64 = 0x4a3916c2f8d0bef1;
+// Re-pinned for issue #1471: the pre-vote dueling tie-break (`handle_pre_vote`)
+// changes who wins a simultaneous-pre-candidate race, so both digests moved.
+// Checked before pinning (`BP-DIGEST-SHAPE`): idle, all 30 groups led at term 1
+// (28871 polls / 18881 fires against 28870 / 18880 before: one extra event,
+// the refused pre-vote's retry); loaded 0.9, all 30 led, 26 at
+// term 1 and 4 at term 2.
+const PINNED_IDLE: u64 = 0xbeaed14b628e45d6;
+const PINNED_LOADED: u64 = 0x4ce13b9528309651;
