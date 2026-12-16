@@ -64,8 +64,8 @@ Harness: [`docs/soak.md`](soak.md). (It uses the chaos history recorder, not B-0
 | ID | Criterion | Status | Evidence | Owner |
 |---|---|---|---|---|
 | B-1 | Chaos scenarios run against real processes: process kill, network partition, clock skew, slow disk, disk full | Partially met | Real-process harness `crates/animusd/tests/chaos.rs` covers process kill (incl. control leader, full power cut), network partition (incl. one-way), delay and SIGSTOP stall, see `docs/chaos.md`. Disk full runs on real size-limited tmpfs mounts (`chaos_disk_full`, #1221; CI job `chaos-disk-full`); it found two real defects (F-1 and F-2, both since fixed). **Clock skew** (`chaos_clock_skew`: libfaketime live wall-clock steps of +/-1 h and boot-time offsets of +/-10 min on the control leader and a seeded node, under the transaction workload) and **slow disk** (`chaos_slow_disk`: ext4 on a dm-delay device per node, delay switched live, one node then every node) are implemented and wired into the nightly `chaos.yml`. `chaos_clock_skew` passed locally (see `docs/chaos.md`); `chaos_slow_disk` could not run in the dev sandbox (no device-mapper in its kernel), so it is untested end to end. First nightly on a hosted runner pending; flips to Met when both are green there | b |
-| B-2 | Each scenario records a client history and passes the `animus-test` oracles | Partially met | History capture and oracle feed (`crates/animusd/tests/chaos_support/workload.rs`, oracles `crates/animus-test/src/check.rs`); the nightly `.github/workflows/chaos.yml` (scenarios plus `chaos-disk-full`) has been green on every scheduled run since 2026-10-31 after the txn/split root causes in `docs/chaos.md` F-2 were fixed. Missing: `docs/chaos.md` still lists Finding 1 as not confirmed end to end and Finding 2 (wrong error class for an unconditional write racing an intent) open, and the two new scenarios (clock skew, slow disk, B-1) have no nightly result yet | b |
-| B-3 | A failure reproducible from a seed is converted into a seeded sim corpus cell | Partially met | Policy in ADR 0074 section 1. The root causes the chaos runs exposed became red-before sim cells: `sim_cluster_auto_split` scenarios, `animus-cp-data` `txn_id_across_groups`, `split_tablet::a_txn_decision_ordered_after_the_fork_is_a_sealed_no_op`, `sim_cluster_dynamo_transact::coordinator_crash_recovers_when_the_survivors_clock_restarted_behind_the_record` (`docs/chaos.md`). Missing: Finding 1 itself (not seed-reproducible, ~1 in 12 smoke runs before the fixes) was never reduced to a cell; its tombstone-GC engine repro is "kept with the report, not committed" | b |
+| B-2 | Each scenario records a client history and passes the `animus-test` oracles | Partially met | History capture and oracle feed (`crates/animusd/tests/chaos_support/workload.rs`, oracles `crates/animus-test/src/check.rs`); the nightly `.github/workflows/chaos.yml` (scenarios plus `chaos-disk-full`) has been green on every scheduled run since 2026-10-31. Findings 1 to 3 in `docs/chaos.md` are all resolved. Missing: the two new scenarios (clock skew, slow disk, B-1) have no nightly result yet | b |
+| B-3 | A failure reproducible from a seed is converted into a seeded sim corpus cell | Met | Policy in ADR 0074 section 1. Every root cause the chaos runs exposed is a red-before sim cell: `sim_cluster_auto_split` scenarios, `animus-cp-data` `txn_id_across_groups`, `split_tablet::a_txn_decision_ordered_after_the_fork_is_a_sealed_no_op`, `sim_cluster_dynamo_transact::coordinator_crash_recovers_when_the_survivors_clock_restarted_behind_the_record`, Finding 1's tombstone-GC mechanism (`txn_abort_restore_history::*` and the `txn_serializable` `lsm_compaction_*` cells, red with the fix reverted, 2026-12-09) and Finding 2 (`sim_cluster_dynamo_intent_blocked`) | b |
 | B-4 | A chaos leg runs in CI or nightly beside the `kind` e2e | Met | `.github/workflows/chaos.yml` (PR smoke + nightly, non-required) beside `.github/workflows/e2e-kind.yml` | b |
 
 ## (c) Fuzzing
@@ -154,10 +154,10 @@ date. Waivers are re-reviewed at every release.
 
 ## Summary (2026-11-14)
 
-Met: X-1 to X-11, A-4, B-4, C-1 to C-5, D-1 to D-8, E-1, E-2 (control plane and tablet groups),
+Met: X-1 to X-11, A-4, B-3, B-4, C-1 to C-5, D-1 to D-8, E-1, E-2 (control plane and tablet groups),
 E-4 to E-7, F-1, F-3, F-4, F-5, G-1, G-6, G-8.
 
-Partially met: A-1, B-1, B-2, B-3, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
+Partially met: A-1, B-1, B-2, D-9, E-3, G-2, G-3, G-4, G-5, G-7, G-9.
 
 Pending-dependency: E-8 (needs B-01 published numbers and C-17 sizing guidance), F-2 (latency
 targets need B-01 numbers; the latency histogram now exists).

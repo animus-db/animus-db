@@ -129,6 +129,15 @@ fn lsm_group(seed: u64) -> (Simulator, Vec<LsmNode>) {
 /// advances the engine's newest version by several milliseconds of HLC and
 /// pushes the memtable past its flush threshold, so compactions run with a GC
 /// floor well above an intent staged before the burst.
+/// Virtual milliseconds between filler writes. `LsmOptions::default()`'s
+/// `tombstone_grace_versions` is now 5 s of HLC (issue #1206's time grace; it
+/// was 1 ms when this cell was written), so a burst must span more than 5 s
+/// (>= 40 fillers here) for compaction to GC the version below the intent. At
+/// the old 5 ms spacing these cells stayed green even with the fix reverted
+/// (the engine never dropped the shadowed value): the burst, not the code under
+/// test, was what had gone stale.
+const BURST_STEP_MS: u64 = 150;
+
 fn compaction_burst(sim: &mut Simulator, leader: &LsmNode, n: u64, seed: u64) {
     for i in 0..n {
         let k = key(format!("filler-{i:04}").as_bytes(), b"r");
@@ -136,7 +145,7 @@ fn compaction_burst(sim: &mut Simulator, leader: &LsmNode, n: u64, seed: u64) {
             ProposeResult::Accepted { .. } => {}
             other => panic!("leader rejected filler put {i}: {other:?} (seed={seed})"),
         }
-        sim.run_for(Duration::from_millis(5));
+        sim.run_for(Duration::from_millis(BURST_STEP_MS));
     }
     sim.run_for(SETTLE);
 }
